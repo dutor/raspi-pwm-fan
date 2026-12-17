@@ -1,0 +1,19 @@
+[Unit]
+Description=Raspberry Pi 4B Hardware PWM Stepless Fan Controller
+After=local-fs.target sysinit.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStartPre=/usr/bin/python3 /usr/local/bin/raspi-pwm-fan -c /etc/raspi-pwm-fan.conf prepare
+ExecStart=/usr/bin/python3 /usr/local/bin/raspi-pwm-fan -c /etc/raspi-pwm-fan.conf run
+Restart=always
+RestartSec=2
+Nice=-5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

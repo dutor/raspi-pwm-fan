@@ -1,0 +1,851 @@
+#!/usr/bin/env python3
+"""
+Raspberry Pi 4B Hardware PWM Stepless Fan Controller.
+
+Uses BCM2711 hardware PWM (/sys/class/pwm) for zero-CPU, jitter-free 25 kHz
+(configurable) PWM speed control with automatic startup hardware readiness
+inspection & self-configuration, EMA temperature smoothing, start/stop
+hysteresis, kick-start boost pulse, slew-rate smoothing, and systemd sd_notify.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import glob
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+DEFAULT_CONFIG_PATH = "/etc/raspi-pwm-fan.conf"
+RUNTIME_STATUS_PATH = "/run/raspi-pwm-fan.json"
+THERMAL_ZONE_PATH = "/sys/class/thermal/thermal_zone0/temp"
+BOOT_CONFIG_CANDIDATES = ("/boot/firmware/config.txt", "/boot/config.txt")
+
+# BCM2711 PWM0 hardware pin mapping:
+# gpio_pin -> (dtoverlay_func, pwm_channel, pinctrl_alt, expected_signal)
+# GPIO 18 (Pin 12): Alt5 (func=2), PWM0_0 (channel 0)
+# GPIO 12 (Pin 32): Alt0 (func=4), PWM0_0 (channel 0)
+# GPIO 13 (Pin 33): Alt0 (func=4), PWM0_1 (channel 1)
+# GPIO 19 (Pin 35): Alt5 (func=2), PWM0_1 (channel 1)
+HW_PWM_PINS: dict[int, tuple[int, int, str, str]] = {
+    18: (2, 0, "a5", "PWM0_0"),
+    12: (4, 0, "a0", "PWM0_0"),
+    13: (4, 1, "a0", "PWM0_1"),
+    19: (2, 1, "a5", "PWM0_1"),
+}
+
+
+@dataclass
+class FanConfig:
+    gpio_pin: int = 18
+    frequency_hz: int = 25000
+    polarity: str = "normal"
+    auto_persist_boot_config: bool = True
+    curve: str = "scurve"  # linear | scurve | quadratic
+    temp_off: float = 37.0
+    temp_start: float = 40.0
+    temp_max: float = 75.0
+    min_duty: float = 25.0
+    max_duty: float = 100.0
+    kickstart_duty: float = 70.0
+    kickstart_ms: int = 400
+    ema_alpha: float = 0.35
+    max_step_per_sec: float = 15.0
+    sample_interval: float = 1.0
+    exit_duty: float = 50.0
+    thermal_path: str = THERMAL_ZONE_PATH
+
+    @classmethod
+    def load(cls, path: str) -> "FanConfig":
+        cfg = cls()
+        if not os.path.exists(path):
+            return cfg
+        parser = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
+        parser.read(path, encoding="utf-8")
+        if "fan" not in parser:
+            return cfg
+        sec = parser["fan"]
+        cfg.gpio_pin = sec.getint("gpio_pin", cfg.gpio_pin)
+        cfg.frequency_hz = sec.getint("frequency_hz", cfg.frequency_hz)
+        cfg.polarity = sec.get("polarity", cfg.polarity).strip()
+        cfg.auto_persist_boot_config = sec.getboolean(
+            "auto_persist_boot_config", cfg.auto_persist_boot_config
+        )
+        cfg.curve = sec.get("curve", cfg.curve).strip().lower()
+        cfg.temp_off = sec.getfloat("temp_off", cfg.temp_off)
+        cfg.temp_start = sec.getfloat("temp_start", cfg.temp_start)
+        cfg.temp_max = sec.getfloat("temp_max", cfg.temp_max)
+        cfg.min_duty = sec.getfloat("min_duty", cfg.min_duty)
+        cfg.max_duty = sec.getfloat("max_duty", cfg.max_duty)
+        cfg.kickstart_duty = sec.getfloat("kickstart_duty", cfg.kickstart_duty)
+        cfg.kickstart_ms = sec.getint("kickstart_ms", cfg.kickstart_ms)
+        cfg.ema_alpha = sec.getfloat("ema_alpha", cfg.ema_alpha)
+        cfg.max_step_per_sec = sec.getfloat("max_step_per_sec", cfg.max_step_per_sec)
+        cfg.sample_interval = sec.getfloat("sample_interval", cfg.sample_interval)
+        cfg.exit_duty = sec.getfloat("exit_duty", cfg.exit_duty)
+        cfg.thermal_path = sec.get("thermal_path", cfg.thermal_path).strip()
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        if self.gpio_pin not in HW_PWM_PINS:
+            raise ValueError(
+                f"Unsupported hardware PWM GPIO {self.gpio_pin}; "
+                f"supported BCM pins: {sorted(HW_PWM_PINS.keys())}"
+            )
+        if not (10 <= self.frequency_hz <= 100_000):
+            raise ValueError(f"frequency_hz must be in [10, 100000], got {self.frequency_hz}")
+        if self.polarity not in ("normal", "inversed"):
+            raise ValueError(f"polarity must be 'normal' or 'inversed', got {self.polarity}")
+        if self.curve not in ("linear", "scurve", "quadratic"):
+            raise ValueError(f"curve must be linear, scurve, or quadratic, got {self.curve}")
+        if not (0.0 <= self.temp_off <= self.temp_start < self.temp_max <= 110.0):
+            raise ValueError(
+                f"Invalid temperature thresholds: temp_off={self.temp_off}, "
+                f"temp_start={self.temp_start}, temp_max={self.temp_max}"
+            )
+        if not (0.0 <= self.min_duty <= self.max_duty <= 100.0):
+            raise ValueError(
+                f"Invalid duty bounds: min_duty={self.min_duty}, max_duty={self.max_duty}"
+            )
+        if not (0.0 < self.ema_alpha <= 1.0):
+            raise ValueError(f"ema_alpha must be in (0, 1], got {self.ema_alpha}")
+        if self.sample_interval <= 0.05:
+            raise ValueError("sample_interval must be > 0.05s")
+
+
+def _read_text(path: str) -> str:
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def _write_text(path: str, value: str) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(value)
+
+
+def read_cpu_temp(thermal_path: str = THERMAL_ZONE_PATH) -> float:
+    return int(_read_text(thermal_path)) / 1000.0
+
+
+def find_boot_config_path() -> str | None:
+    for candidate in BOOT_CONFIG_CANDIDATES:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _parse_overlay_kv(params_str: str) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    for item in params_str.split(","):
+        item = item.strip()
+        if "=" in item:
+            k, v = item.split("=", 1)
+            kv[k.strip()] = v.strip()
+    return kv
+
+
+def ensure_boot_config_ready(gpio_pin: int, alt_func: int, quiet_ready: bool = False) -> None:
+    """Check if boot config.txt persists hardware PWM for (gpio_pin, alt_func); fix if needed."""
+    boot_cfg = find_boot_config_path()
+    if not boot_cfg:
+        logging.warning("[SKIP] Boot config.txt not found; skipping persistence check")
+        return
+
+    ready_lvl = logging.DEBUG if quiet_ready else logging.INFO
+    desired_line = f"dtoverlay=pwm,pin={gpio_pin},func={alt_func}"
+    with open(boot_cfg, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    section = "[all]"
+    existing_pwm_line_idx: int | None = None
+
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped.lower()
+            continue
+        if section not in ("[all]", "[pi4]"):
+            continue
+
+        m = re.match(r"^dtoverlay\s*=\s*(pwm(?:-2chan)?)(?:,(.*))?$", stripped)
+        if not m:
+            continue
+        ov_name = m.group(1)
+        kv = _parse_overlay_kv(m.group(2) or "")
+        if ov_name == "pwm":
+            pin = int(kv.get("pin", "18"))
+            func = int(kv.get("func", "2"))
+            if pin == gpio_pin and func == alt_func:
+                logging.log(ready_lvl, "[READY] Boot config (%s): %s", boot_cfg, stripped)
+                return
+            existing_pwm_line_idx = idx
+        elif ov_name == "pwm-2chan":
+            pin1 = int(kv.get("pin", "18"))
+            func1 = int(kv.get("func", "2"))
+            pin2 = int(kv.get("pin2", "19"))
+            func2 = int(kv.get("func2", "2"))
+            if (pin1 == gpio_pin and func1 == alt_func) or (pin2 == gpio_pin and func2 == alt_func):
+                logging.log(ready_lvl, "[READY] Boot config (%s): %s", boot_cfg, stripped)
+                return
+
+    if os.geteuid() != 0:
+        logging.warning(
+            "[WARN] Boot config (%s) missing '%s' (run as root to auto-update)",
+            boot_cfg,
+            desired_line,
+        )
+        return
+
+    bak_path = f"{boot_cfg}.raspi-pwm-fan.bak"
+    if not os.path.exists(bak_path):
+        shutil.copy2(boot_cfg, bak_path)
+
+    if existing_pwm_line_idx is not None:
+        old = lines[existing_pwm_line_idx].strip()
+        lines[existing_pwm_line_idx] = f"{desired_line}\n"
+        logging.info(
+            "[AUTO-CONFIG] Updated %s: '%s' -> '%s'",
+            boot_cfg,
+            old,
+            desired_line,
+        )
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        # Ensure we are in [all] section if the file ended under another board filter
+        if section != "[all]":
+            lines.append("\n[all]\n")
+        lines.append(f"# Hardware PWM0 on BCM GPIO {gpio_pin} (managed by raspi-pwm-fan)\n")
+        lines.append(f"{desired_line}\n")
+        logging.info("[AUTO-CONFIG] Appended '%s' to %s", desired_line, boot_cfg)
+
+    st_mode = os.stat(boot_cfg).st_mode
+    tmp_path = f"{boot_cfg}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    os.chmod(tmp_path, st_mode)
+    os.replace(tmp_path, boot_cfg)
+
+
+def get_gpio_pinmux_state(gpio_pin: int) -> str | None:
+    pinctrl_bin = shutil.which("pinctrl")
+    if not pinctrl_bin:
+        return None
+    res = subprocess.run(
+        [pinctrl_bin, "get", str(gpio_pin)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+class HardwarePWM:
+    """Sysfs driver wrapper for BCM2711 PWM0 controller (fe20c000.pwm) with full self-check."""
+
+    def __init__(
+        self,
+        gpio_pin: int,
+        frequency_hz: int,
+        polarity: str = "normal",
+        persist_boot: bool = True,
+        quiet_ready: bool = False,
+    ) -> None:
+        if gpio_pin not in HW_PWM_PINS:
+            raise ValueError(f"GPIO {gpio_pin} does not support BCM2711 hardware PWM0")
+        self.gpio_pin = gpio_pin
+        self.alt_func, self.channel, self.pinctrl_alt, self.expected_signal = HW_PWM_PINS[gpio_pin]
+        self.frequency_hz = frequency_hz
+        self.period_ns = round(1_000_000_000 / frequency_hz)
+        self.polarity = polarity
+        self._ready_lvl = logging.DEBUG if quiet_ready else logging.INFO
+
+        if persist_boot:
+            ensure_boot_config_ready(self.gpio_pin, self.alt_func, quiet_ready=quiet_ready)
+
+        self._ensure_kernel_module()
+        self.chip_dir = self._ensure_pwm_chip()
+        self._ensure_gpio_pinmux()
+        self.pwm_dir = os.path.join(self.chip_dir, f"pwm{self.channel}")
+        self._export_and_configure()
+
+    @staticmethod
+    def find_pwm0_chip() -> str | None:
+        chips = sorted(glob.glob("/sys/class/pwm/pwmchip*"))
+        for chip in chips:
+            real = os.path.realpath(chip)
+            # Match BCM2711 PWM0 (fe20c000.pwm / 7e20c000.pwm), avoiding audio PWM1 (fe20c800.pwm)
+            if "20c000.pwm" in real:
+                return chip
+        for chip in chips:
+            real = os.path.realpath(chip)
+            if "20c800.pwm" not in real:
+                return chip
+        return None
+
+    def _ensure_kernel_module(self) -> None:
+        if os.path.isdir("/sys/module/pwm_bcm2835"):
+            logging.log(self._ready_lvl, "[READY] Kernel module: pwm_bcm2835 loaded")
+            return
+        modprobe_bin = shutil.which("modprobe")
+        if modprobe_bin and os.geteuid() == 0:
+            res = subprocess.run(
+                [modprobe_bin, "pwm-bcm2835"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0 and os.path.isdir("/sys/module/pwm_bcm2835"):
+                logging.info("[AUTO-CONFIG] Loaded kernel module pwm-bcm2835")
+
+    def _ensure_pwm_chip(self) -> str:
+        chip = self.find_pwm0_chip()
+        if chip is not None:
+            logging.log(self._ready_lvl, "[READY] PWM0 controller: %s (%s)", chip, os.path.realpath(chip))
+            return chip
+
+        dtoverlay_bin = shutil.which("dtoverlay")
+        if dtoverlay_bin:
+            logging.info(
+                "[AUTO-CONFIG] PWM0 chip missing; applying dtoverlay pwm pin=%d func=%d",
+                self.gpio_pin,
+                self.alt_func,
+            )
+            subprocess.run(
+                [
+                    dtoverlay_bin,
+                    "pwm",
+                    f"pin={self.gpio_pin}",
+                    f"func={self.alt_func}",
+                ],
+                check=True,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                chip = self.find_pwm0_chip()
+                if chip is not None:
+                    logging.info("[READY] PWM0 controller activated: %s", chip)
+                    return chip
+                time.sleep(0.05)
+
+        raise RuntimeError(
+            "PWM0 sysfs node not found under /sys/class/pwm. "
+            f"Ensure 'dtoverlay=pwm,pin={self.gpio_pin},func={self.alt_func}' is enabled."
+        )
+
+    def _ensure_gpio_pinmux(self) -> None:
+        state = get_gpio_pinmux_state(self.gpio_pin)
+        if state is None:
+            return
+        if self.expected_signal in state or f" {self.pinctrl_alt} " in state:
+            logging.log(self._ready_lvl, "[READY] GPIO%d pinmux: %s", self.gpio_pin, state)
+            return
+
+        pinctrl_bin = shutil.which("pinctrl")
+        if pinctrl_bin and os.geteuid() == 0:
+            logging.info(
+                "[AUTO-CONFIG] GPIO%d pinmux is '%s' (expected %s/%s); switching to %s",
+                self.gpio_pin,
+                state,
+                self.pinctrl_alt,
+                self.expected_signal,
+                self.pinctrl_alt,
+            )
+            subprocess.run(
+                [pinctrl_bin, "set", str(self.gpio_pin), self.pinctrl_alt],
+                check=True,
+            )
+            new_state = get_gpio_pinmux_state(self.gpio_pin) or ""
+            if self.expected_signal not in new_state and f" {self.pinctrl_alt} " not in new_state:
+                raise RuntimeError(
+                    f"Failed to switch GPIO{self.gpio_pin} to {self.expected_signal}; state: {new_state}"
+                )
+            logging.info("[READY] GPIO%d pinmux configured: %s", self.gpio_pin, new_state)
+
+    def _export_and_configure(self) -> None:
+        exported_now = False
+        if not os.path.isdir(self.pwm_dir):
+            try:
+                _write_text(os.path.join(self.chip_dir, "export"), str(self.channel))
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Failed to export {self.pwm_dir} ({exc}). Check if another kernel fan overlay "
+                    "(e.g. pwm-fan) is occupying the PWM channel."
+                ) from exc
+            exported_now = True
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if os.path.exists(os.path.join(self.pwm_dir, "period")):
+                    break
+                time.sleep(0.02)
+
+        period_path = os.path.join(self.pwm_dir, "period")
+        duty_path = os.path.join(self.pwm_dir, "duty_cycle")
+        pol_path = os.path.join(self.pwm_dir, "polarity")
+        enable_path = os.path.join(self.pwm_dir, "enable")
+
+        cur_period = int(_read_text(period_path) or "0")
+        cur_duty = int(_read_text(duty_path) or "0")
+        cur_pol = _read_text(pol_path)
+        cur_enable = _read_text(enable_path)
+
+        changed_attrs: list[str] = []
+        if exported_now:
+            changed_attrs.append(f"exported pwm{self.channel}")
+
+        # In Linux PWM sysfs, duty_cycle must never exceed period
+        if cur_period != self.period_ns:
+            if cur_duty > self.period_ns:
+                _write_text(duty_path, "0")
+            _write_text(period_path, str(self.period_ns))
+            changed_attrs.append(f"period={self.period_ns}ns ({self.frequency_hz}Hz)")
+
+        # Polarity can only be modified while disabled
+        if cur_pol != self.polarity:
+            if _read_text(enable_path) == "1":
+                _write_text(enable_path, "0")
+            _write_text(pol_path, self.polarity)
+            changed_attrs.append(f"polarity={self.polarity}")
+
+        if _read_text(enable_path) != "1":
+            _write_text(enable_path, "1")
+            if cur_enable != "1":
+                changed_attrs.append("enable=1")
+
+        if changed_attrs:
+            logging.info("[AUTO-CONFIG] Sysfs %s: %s", self.pwm_dir, ", ".join(changed_attrs))
+        else:
+            logging.log(
+                self._ready_lvl,
+                "[READY] Sysfs %s: period=%dns (%dHz), polarity=%s, enable=1",
+                self.pwm_dir,
+                self.period_ns,
+                self.frequency_hz,
+                self.polarity,
+            )
+
+    def set_duty(self, duty_percent: float) -> float:
+        clamped = max(0.0, min(100.0, duty_percent))
+        duty_ns = round(self.period_ns * (clamped / 100.0))
+        # Keep enable=1 even at 0% so GPIO18 is actively driven LOW (4-wire PWM fans pull up when floating!)
+        _write_text(os.path.join(self.pwm_dir, "duty_cycle"), str(duty_ns))
+        if _read_text(os.path.join(self.pwm_dir, "enable")) != "1":
+            _write_text(os.path.join(self.pwm_dir, "enable"), "1")
+        return clamped
+
+
+def ensure_environment_ready(cfg: FanConfig, quiet_ready: bool = False) -> HardwarePWM:
+    """Validate thermal sensor + prepare all hardware PWM prerequisites."""
+    if not os.path.isfile(cfg.thermal_path):
+        raise RuntimeError(f"CPU thermal sensor not found at {cfg.thermal_path}")
+    temp_c = read_cpu_temp(cfg.thermal_path)
+    if not (-20.0 <= temp_c <= 125.0):
+        raise RuntimeError(f"Abnormal CPU temperature reading from {cfg.thermal_path}: {temp_c}C")
+    logging.log(
+        logging.DEBUG if quiet_ready else logging.INFO,
+        "[READY] Thermal sensor (%s): %.2fC",
+        cfg.thermal_path,
+        temp_c,
+    )
+
+    return HardwarePWM(
+        cfg.gpio_pin,
+        cfg.frequency_hz,
+        cfg.polarity,
+        persist_boot=cfg.auto_persist_boot_config,
+        quiet_ready=quiet_ready,
+    )
+
+
+class SteplessController:
+    """Maps temperature to PWM duty cycle with hysteresis, smooth curve, and slew limit."""
+
+    def __init__(self, cfg: FanConfig, pwm: HardwarePWM) -> None:
+        self.cfg = cfg
+        self.pwm = pwm
+        self.ema_temp: float | None = None
+        self.spinning: bool = False
+        self.applied_duty: float = 0.0
+        self.start_ts: float = time.time()
+
+    def _shape_curve(self, ratio: float) -> float:
+        x = max(0.0, min(1.0, ratio))
+        if self.cfg.curve == "quadratic":
+            return x * x
+        if self.cfg.curve == "scurve":
+            return x * x * (3.0 - 2.0 * x)
+        return x
+
+    def compute_target_duty(self, temp_c: float) -> float:
+        if not self.spinning:
+            if temp_c < self.cfg.temp_start:
+                return 0.0
+            self.spinning = True
+            logging.info(
+                "CPU %.1fC >= start threshold %.1fC -> starting fan",
+                temp_c,
+                self.cfg.temp_start,
+            )
+        else:
+            if temp_c <= self.cfg.temp_off:
+                self.spinning = False
+                logging.info(
+                    "CPU %.1fC <= stop threshold %.1fC -> stopping fan (0%%)",
+                    temp_c,
+                    self.cfg.temp_off,
+                )
+                return 0.0
+
+        if temp_c <= self.cfg.temp_start:
+            return self.cfg.min_duty
+        if temp_c >= self.cfg.temp_max:
+            return self.cfg.max_duty
+
+        ratio = (temp_c - self.cfg.temp_start) / (self.cfg.temp_max - self.cfg.temp_start)
+        shaped = self._shape_curve(ratio)
+        return self.cfg.min_duty + shaped * (self.cfg.max_duty - self.cfg.min_duty)
+
+    def step(self, dt: float) -> dict[str, float | bool | str]:
+        raw_temp = read_cpu_temp(self.cfg.thermal_path)
+        if self.ema_temp is None:
+            self.ema_temp = raw_temp
+        else:
+            a = self.cfg.ema_alpha
+            self.ema_temp = a * raw_temp + (1.0 - a) * self.ema_temp
+
+        was_stopped = self.applied_duty <= 0.01
+        target = self.compute_target_duty(self.ema_temp)
+
+        # Kick-start boost from dead stop to overcome static rotor friction
+        if was_stopped and target > 0.0:
+            if self.cfg.kickstart_ms > 0 and target < self.cfg.kickstart_duty:
+                self.pwm.set_duty(self.cfg.kickstart_duty)
+                time.sleep(self.cfg.kickstart_ms / 1000.0)
+            next_duty = target
+        elif target == 0.0 or self.ema_temp >= self.cfg.temp_max:
+            next_duty = target
+        else:
+            max_delta = self.cfg.max_step_per_sec * max(0.1, dt)
+            delta = target - self.applied_duty
+            if abs(delta) > max_delta:
+                next_duty = self.applied_duty + (max_delta if delta > 0 else -max_delta)
+            else:
+                next_duty = target
+
+        self.applied_duty = self.pwm.set_duty(next_duty)
+        status = {
+            "timestamp": round(time.time(), 2),
+            "uptime_sec": round(time.time() - self.start_ts, 1),
+            "raw_temp_c": round(raw_temp, 2),
+            "ema_temp_c": round(self.ema_temp, 2),
+            "target_duty_pct": round(target, 2),
+            "applied_duty_pct": round(self.applied_duty, 2),
+            "spinning": self.spinning,
+            "gpio_pin": self.cfg.gpio_pin,
+            "frequency_hz": self.cfg.frequency_hz,
+            "curve": self.cfg.curve,
+            "pwm_dir": self.pwm.pwm_dir,
+        }
+        self._write_runtime_status(status)
+        return status
+
+    @staticmethod
+    def _write_runtime_status(status: dict) -> None:
+        tmp_path = f"{RUNTIME_STATUS_PATH}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(status, f, indent=2)
+            os.replace(tmp_path, RUNTIME_STATUS_PATH)
+        except OSError:
+            pass
+
+
+class SystemdNotifier:
+    """Zero-dependency systemd sd_notify client (READY=1, STATUS=..., STOPPING=1)."""
+
+    def __init__(self) -> None:
+        addr = os.environ.get("NOTIFY_SOCKET", "")
+        self.addr: str | None = None
+        self.sock: socket.socket | None = None
+        self._last_status: str = ""
+        if addr:
+            self.addr = ("\0" + addr[1:]) if addr.startswith("@") else addr
+            try:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            except OSError:
+                self.sock = None
+
+    def notify(self, payload: str) -> None:
+        if not self.sock or not self.addr:
+            return
+        try:
+            self.sock.sendto(payload.encode("utf-8"), self.addr)
+        except OSError:
+            pass
+
+    def set_status(self, status_line: str, ready: bool = False, stopping: bool = False) -> None:
+        parts: list[str] = []
+        if ready:
+            parts.append("READY=1")
+        if stopping:
+            parts.append("STOPPING=1")
+        if ready or stopping or status_line != self._last_status:
+            parts.append(f"STATUS={status_line}")
+            self._last_status = status_line
+        if parts:
+            self.notify("\n".join(parts))
+
+    def close(self) -> None:
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+
+def format_systemd_status(st: dict[str, float | bool | str], cfg: FanConfig) -> str:
+    raw_t = float(st["raw_temp_c"])
+    ema_t = float(st["ema_temp_c"])
+    applied = float(st["applied_duty_pct"])
+    target = float(st["target_duty_pct"])
+    spinning = bool(st["spinning"])
+    freq_str = (
+        f"{cfg.frequency_hz // 1000}kHz"
+        if cfg.frequency_hz >= 1000 and cfg.frequency_hz % 1000 == 0
+        else f"{cfg.frequency_hz}Hz"
+    )
+
+    if not spinning or applied <= 0.01:
+        fan_str = f"idle 0% (start >={cfg.temp_start:.0f}C)"
+    elif abs(target - applied) >= 0.5:
+        fan_str = f"{applied:.1f}% -> {target:.1f}%"
+    else:
+        fan_str = f"{applied:.1f}%"
+
+    return (
+        f"CPU {raw_t:.1f}C (avg {ema_t:.1f}C) | Fan {fan_str} | "
+        f"GPIO{cfg.gpio_pin} {freq_str} ({cfg.curve} {cfg.temp_off:.0f}/{cfg.temp_start:.0f}-{cfg.temp_max:.0f}C)"
+    )
+
+
+def cmd_prepare(args: argparse.Namespace) -> int:
+    cfg = FanConfig.load(args.config)
+    logging.info("Checking hardware PWM prerequisites for BCM GPIO %d...", cfg.gpio_pin)
+    ensure_environment_ready(cfg)
+    logging.info("All hardware PWM prerequisites are ready.")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg = FanConfig.load(args.config)
+    notifier = SystemdNotifier()
+    notifier.set_status(f"Preparing hardware PWM on GPIO{cfg.gpio_pin}...")
+    pwm = ensure_environment_ready(cfg, quiet_ready=True)
+    ctrl = SteplessController(cfg, pwm)
+
+    running = True
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        nonlocal running
+        logging.info("Received signal %d, shutting down controller...", signum)
+        running = False
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    logging.info(
+        "Started raspi-pwm-fan on BCM GPIO %d (%s, %d Hz, curve=%s, "
+        "off=%.1fC, start=%.1fC, max=%.1fC, duty=%.0f%%..%.0f%%)",
+        cfg.gpio_pin,
+        pwm.pwm_dir,
+        cfg.frequency_hz,
+        cfg.curve,
+        cfg.temp_off,
+        cfg.temp_start,
+        cfg.temp_max,
+        cfg.min_duty,
+        cfg.max_duty,
+    )
+
+    last_ts = time.monotonic()
+    last_logged_duty = -999.0
+    first_cycle = True
+    try:
+        while running:
+            now = time.monotonic()
+            dt = max(0.05, now - last_ts)
+            last_ts = now
+
+            st = ctrl.step(dt)
+            notifier.set_status(format_systemd_status(st, cfg), ready=first_cycle)
+            first_cycle = False
+
+            applied = float(st["applied_duty_pct"])
+            if abs(applied - last_logged_duty) >= 5.0:
+                logging.info(
+                    "Temp=%.1fC (EMA=%.1fC) -> PWM duty=%.1f%%",
+                    st["raw_temp_c"],
+                    st["ema_temp_c"],
+                    applied,
+                )
+                last_logged_duty = applied
+
+            # Responsive sleep in small increments so SIGTERM exits promptly
+            deadline = time.monotonic() + cfg.sample_interval
+            while running and time.monotonic() < deadline:
+                time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
+    except Exception as exc:
+        logging.exception("Unhandled error in control loop; engaging 100%% fail-safe speed!")
+        notifier.set_status(f"Fail-safe 100% ({type(exc).__name__}: {exc})")
+        notifier.close()
+        try:
+            pwm.set_duty(100.0)
+        except Exception:
+            pass
+        return 1
+
+    logging.info("Applying safe exit duty cycle: %.1f%%", cfg.exit_duty)
+    pwm.set_duty(cfg.exit_duty)
+    notifier.set_status(f"Stopping, fallback duty set to {cfg.exit_duty:.1f}%", stopping=True)
+    notifier.close()
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = FanConfig.load(args.config)
+    temp_c = read_cpu_temp(cfg.thermal_path)
+    chip = HardwarePWM.find_pwm0_chip()
+    alt_func, channel, _, expected_sig = HW_PWM_PINS[cfg.gpio_pin]
+    boot_cfg = find_boot_config_path()
+    pinmux = get_gpio_pinmux_state(cfg.gpio_pin)
+
+    print(f"CPU Temperature : {temp_c:.2f} C")
+    print(f"Configured GPIO : BCM GPIO {cfg.gpio_pin} (PWM channel {channel}, {cfg.frequency_hz} Hz)")
+    if pinmux:
+        mux_ok = "READY" if expected_sig in pinmux else "MISMATCH"
+        print(f"GPIO Pinmux     : [{mux_ok}] {pinmux}")
+    if boot_cfg:
+        print(f"Boot Config     : {boot_cfg} (expected dtoverlay=pwm,pin={cfg.gpio_pin},func={alt_func})")
+    print(
+        f"Thermal Curve   : {cfg.curve} | off<={cfg.temp_off}C, "
+        f"start>={cfg.temp_start}C ({cfg.min_duty}%), max>={cfg.temp_max}C ({cfg.max_duty}%)"
+    )
+
+    if chip:
+        pwm_dir = os.path.join(chip, f"pwm{channel}")
+        print(f"Sysfs PWM Chip  : {chip} -> {os.path.realpath(chip)}")
+        if os.path.isdir(pwm_dir):
+            period = int(_read_text(os.path.join(pwm_dir, "period")) or "0")
+            duty = int(_read_text(os.path.join(pwm_dir, "duty_cycle")) or "0")
+            enable = _read_text(os.path.join(pwm_dir, "enable"))
+            pol = _read_text(os.path.join(pwm_dir, "polarity"))
+            freq = (1_000_000_000 / period) if period > 0 else 0.0
+            pct = (duty / period * 100.0) if period > 0 else 0.0
+            print(
+                f"Hardware State  : enable={enable}, polarity={pol}, "
+                f"freq={freq:.0f} Hz, duty={pct:.2f}% ({duty}/{period} ns)"
+            )
+        else:
+            print(f"Hardware State  : pwm{channel} not exported yet")
+    else:
+        print("Sysfs PWM Chip  : NOT LOADED")
+
+    if os.path.exists(RUNTIME_STATUS_PATH):
+        try:
+            with open(RUNTIME_STATUS_PATH, "r", encoding="utf-8") as f:
+                rt = json.load(f)
+            age = time.time() - float(rt.get("timestamp", 0))
+            print(
+                f"Daemon Telemetry: EMA={rt.get('ema_temp_c')}C, "
+                f"target={rt.get('target_duty_pct')}%, applied={rt.get('applied_duty_pct')}%, "
+                f"spinning={rt.get('spinning')} (updated {age:.1f}s ago)"
+            )
+        except Exception:
+            pass
+    return 0
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    cfg = FanConfig.load(args.config)
+    pwm = ensure_environment_ready(cfg)
+    applied = pwm.set_duty(args.duty)
+    print(f"Set BCM GPIO {cfg.gpio_pin} hardware PWM ({cfg.frequency_hz} Hz) duty cycle to {applied:.1f}%")
+    return 0
+
+
+def cmd_test(args: argparse.Namespace) -> int:
+    cfg = FanConfig.load(args.config)
+    pwm = ensure_environment_ready(cfg)
+    steps = [30.0, 60.0, 100.0, 40.0]
+    print(f"Running PWM fan ramp test on BCM GPIO {cfg.gpio_pin} ({cfg.frequency_hz} Hz)...")
+    for d in steps:
+        pwm.set_duty(d)
+        print(f"  -> Duty cycle: {d:.0f}% (holding 2.5s)")
+        time.sleep(2.5)
+    print("Ramp test finished.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Raspberry Pi 4B Hardware PWM Stepless Fan Controller")
+    p.add_argument(
+        "-c",
+        "--config",
+        default=DEFAULT_CONFIG_PATH,
+        help=f"Path to configuration file (default: {DEFAULT_CONFIG_PATH})",
+    )
+    p.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+
+    sub = p.add_subparsers(dest="command")
+    sub.add_parser("prepare", help="Check and auto-configure all hardware PWM prerequisites")
+    sub.add_parser("run", help="Run continuous stepless fan control daemon (default)")
+    sub.add_parser("status", help="Show current CPU temperature and hardware PWM status")
+
+    p_set = sub.add_parser("set", help="Manually set PWM duty cycle percentage (0-100)")
+    p_set.add_argument("duty", type=float, help="Duty cycle percentage (0..100)")
+
+    sub.add_parser("test", help="Run a short 30%% -> 60%% -> 100%% -> 40%% speed ramp test")
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    cmd = args.command or "run"
+    if cmd == "prepare":
+        return cmd_prepare(args)
+    if cmd == "run":
+        return cmd_run(args)
+    if cmd == "status":
+        return cmd_status(args)
+    if cmd == "set":
+        return cmd_set(args)
+    if cmd == "test":
+        return cmd_test(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

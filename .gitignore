@@ -1,0 +1,8 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# macOS / Editor metadata
+.DS_Store
+*.swp
+*~
