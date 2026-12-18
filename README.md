@@ -1,37 +1,37 @@
 # Raspberry Pi 4B Hardware PWM Stepless Fan Controller
 
-A stepless PWM fan control daemon powered by the Raspberry Pi 4B (BCM2711) native hardware PWM controller (`fe20c000.pwm` / `/sys/class/pwm`), featuring **25 kHz zero-CPU-overhead, whine-free** operation with zero third-party Python dependencies.
+A stepless PWM fan control daemon powered by the Raspberry Pi 4B (BCM2711) native hardware PWM controller (`fe20c000.pwm` / `/sys/class/pwm`) and Linux GPIO v2 character device (`/dev/gpiochip*`) edge-interrupt **Tachometer (`RPM`) telemetry**, featuring **25 kHz zero-CPU-overhead, whine-free** operation with zero third-party Python dependencies.
 
 ## 1. Hardware Wiring
 
 ![Raspberry Pi 4B 25 kHz Hardware PWM Fan Wiring](./rpi4b_pwm_fan_wiring.jpg)
 
-### 3-Wire / 4-Wire 5V PWM Fan Connection (Default: `GPIO 18` / Pin 12)
+### 3-Wire / 4-Wire 5V PWM Fan Connection (`GPIO 18` PWM + Optional `GPIO 17` Tach)
 
-Orient the Raspberry Pi 4B with the **USB and Ethernet ports at the bottom** (microSD card slot at the top). On the 40-pin GPIO header along the right edge, **all three required connections sit on the outer even-numbered column** closest to the board edge:
+Orient the Raspberry Pi 4B with the **USB and Ethernet ports at the bottom** (microSD card slot at the top). On the 40-pin GPIO header along the right edge, power and PWM sit on the **outer even-numbered column**, while the optional 4-wire **Tachometer (`RPM`)** wire plugs into **Pin 11 (`GPIO 17`)** directly across from **Pin 12 (`GPIO 18`)**:
 
 ```text
-               40-Pin GPIO Header (Pins 1-14, USB/Ethernet at bottom)
-                    Inner (Odd)        Outer (Even, board edge)
-                   +------------+----+----+------------+
-             3.3V  |  ( 1 )     |    |    |     ( 2 )  |  5V
-           GPIO 2  |  ( 3 )     |    |    |     [ 4 ]  |  5V POWER   ---> Fan +5V (Red)
-           GPIO 3  |  ( 5 )     |    |    |     [ 6 ]  |  GND        ---> Fan GND (Black)
-           GPIO 4  |  ( 7 )     |    |    |     ( 8 )  |  UART TX    (skip)
-              GND  |  ( 9 )     |    |    |     (10 )  |  UART RX    (skip)
-          GPIO 17  |  (11 )     |    |    |     [12 ]  |  GPIO 18    ---> Fan PWM 25 kHz (Blue)
-          GPIO 27  |  (13 )     |    |    |     (14 )  |  GND
-                   +------------+----+----+------------+
+                       40-Pin GPIO Header (Pins 1-14, USB/Ethernet at bottom)
+                             Inner (Odd)        Outer (Even, board edge)
+                            +------------+----+----+------------+
+                      3.3V  |  ( 1 )     |    |    |     ( 2 )  |  5V
+                    GPIO 2  |  ( 3 )     |    |    |     [ 4 ]  |  5V POWER   ---> Fan +5V (Red)
+                    GPIO 3  |  ( 5 )     |    |    |     [ 6 ]  |  GND        ---> Fan GND (Black)
+                    GPIO 4  |  ( 7 )     |    |    |     ( 8 )  |  UART TX    (skip)
+                       GND  |  ( 9 )     |    |    |     (10 )  |  UART RX    (skip)
+  Fan Tach (Yellow) -> [11] |  GPIO 17   |    |    |     [12 ]  |  GPIO 18    ---> Fan PWM 25 kHz (Blue)
+                   GPIO 27  |  (13 )     |    |    |     (14 )  |  GND
+                            +------------+----+----+------------+
 ```
 
-| Fan Wire | Signal | Physical Pin (Pi 4B) | BCM Pin | Connection Notes |
+| Fan Wire (Pi 4 / Pi 5 Fans) | Signal | Physical Pin (Pi 4B) | BCM Pin | Connection Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | **Red** | `+5V` Power | **Pin 4** (or Pin 2) | `5V` | Connect directly to the 5V board power rail |
 | **Black** | `GND` Ground | **Pin 6** (or Pin 14) | `GND` | Common ground reference (adjacent to Pin 4) |
 | **Blue** | `PWM` Control | **Pin 12** | `GPIO 18` (`PWM0_0`) | Skip Pins 8 & 10; 3.3V 25 kHz hardware PWM output |
-| **Yellow / Green** *(4-wire only)* | `Tach` Feedback | **Leave unconnected** | -- | RPM tachometer output is not required for PWM control |
+| **Yellow / Green** *(4-wire only)* | `Tach` Feedback | **Pin 11** *(or unconnected)* | `GPIO 17` | Optional RPM sense (3.3V internal pull-up enabled) |
 
-> **Tip (Connector Layout)**: **Pin 4 (`5V`)** and **Pin 6 (`GND`)** are adjacent, whereas **Pin 12 (`GPIO 18`)** is two pins further down (skipping Pins 8 and 10). If your fan uses a single 3-pin or 4-pin DuPont housing, gently lift the plastic retention tab on the **Blue (`PWM`)** wire terminal to slide it into a single-pin housing for **Pin 12**, while plugging **Red (`+5V`)** and **Black (`GND`)** onto **Pin 4** and **Pin 6**. Always double-check your fan vendor's wire color pinout before powering on.
+> **Tip (Raspberry Pi 5 4-Pin `JST-SH` Fans)**: Fans built for the Raspberry Pi 5 dedicated 4-pin `JST-SH` header (`1:+5V Red`, `2:PWM Blue`, `3:GND Black`, `4:Tach Yellow`) use standard 3.3V-compatible open-collector `Tach` outputs and can be repinned into DuPont terminals directly onto **Pins 4, 6, 12, and 11** as shown above. If using a generic third-party 5V fan, verify with a multimeter that its floating `Tach` wire is open-collector (`<= 3.3V`) and does not internally pull up to `5V` before connecting to `GPIO 17`. For 3-wire fans without a `Tach` wire, leave **Pin 11** unconnected (or set `tach_gpio_pin = none`).
 
 ### Alternative Supported Hardware PWM0 Pins
 
@@ -57,33 +57,34 @@ chmod +x install.sh
 sudo ./install.sh
 ```
 
-The installer deploys the executable, configuration file, and systemd unit, then enables and starts `raspi-pwm-fan.service`. **On every startup (`ExecStartPre=... prepare`), the service automatically performs a 6-step hardware readiness check and self-repair**:
+The installer deploys the executable, configuration file, and systemd unit, then enables and starts `raspi-pwm-fan.service`. **On every startup (`ExecStartPre=... prepare`), the service automatically performs a 7-step hardware readiness check and self-repair**:
 1. Verifies the CPU thermal sensor (`/sys/class/thermal/thermal_zone0/temp`).
 2. Checks whether `/boot/firmware/config.txt` persists `dtoverlay=pwm,pin=...,func=...` for the configured pin (automatically adds or updates it if missing or if `gpio_pin` changed).
 3. Checks whether the `pwm_bcm2835` kernel module is loaded (runs `modprobe` automatically if not).
 4. Checks whether the BCM2711 `PWM0` controller (`fe20c000.pwm`) is active (hot-loads `dtoverlay pwm` automatically if inactive, with no reboot required).
 5. Verifies the target GPIO pinmux state via `pinctrl` (e.g., ensuring `GPIO18` is set to `a5 / PWM0_0`, switching the alternate function automatically if needed).
 6. Ensures the `/sys/class/pwm/pwmchip*/pwm*` channel is exported and configured with the target period (`25 kHz`), polarity, and enabled state.
+7. Configures the optional tachometer GPIO line (`GPIO17` by default) via `/dev/gpiochip*` (`GPIO_V2_GET_LINE_IOCTL`) with internal `3.3V` pull-up bias, `250 us` glitch debounce, and falling-edge interrupt timestamps for real-time RPM and stall detection.
 
 ## 3. Common Operations
 
 ```bash
-# Check service status via systemd (the Status line shows live CPU temp, smoothed temp, and PWM duty cycle)
+# Check service status via systemd (Status line shows live CPU temp, smoothed temp, PWM duty, and RPM)
 systemctl status raspi-pwm-fan
 
-# Or inspect detailed hardware PWM sysfs and pinmux state directly
+# Or inspect detailed hardware PWM sysfs, pinmux, and tachometer RPM directly
 raspi-pwm-fan status
 
 # Follow live service logs
 sudo journalctl -u raspi-pwm-fan -f
 
-# Edit thermal curve settings and restart to apply
+# Edit thermal curve or tachometer settings and restart to apply
 sudo vim /etc/raspi-pwm-fan.conf
 sudo systemctl restart raspi-pwm-fan
 
-# Manually test fan speeds (stop the daemon first)
+# Manually test fan speeds and measure RPM at each step (stop the daemon first)
 sudo systemctl stop raspi-pwm-fan
-sudo raspi-pwm-fan test          # Automatic step ramp test: 30% -> 60% -> 100% -> 40%
+sudo raspi-pwm-fan test          # Automatic step ramp test: 30% -> 60% -> 100% -> 40% with RPM readout
 sudo raspi-pwm-fan set 80        # Lock PWM duty cycle at 80%
 sudo systemctl start raspi-pwm-fan
 ```

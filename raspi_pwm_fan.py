@@ -3,15 +3,21 @@
 Raspberry Pi 4B Hardware PWM Stepless Fan Controller.
 
 Uses BCM2711 hardware PWM (/sys/class/pwm) for zero-CPU, jitter-free 25 kHz
-(configurable) PWM speed control with automatic startup hardware readiness
-inspection & self-configuration, EMA temperature smoothing, start/stop
-hysteresis, kick-start boost pulse, slew-rate smoothing, and systemd sd_notify.
+(configurable) PWM speed control and optional Linux GPIO character device v2
+(/dev/gpiochip*) edge-interrupt tachometer RPM monitoring with zero external
+Python dependencies. Features automatic startup hardware readiness inspection
+and self-configuration, EMA temperature smoothing, start/stop hysteresis,
+kick-start boost pulse, slew-rate smoothing, stall detection, and systemd
+sd_notify integration.
 """
 
 from __future__ import annotations
 
 import argparse
 import configparser
+import ctypes
+import errno
+import fcntl
 import glob
 import json
 import logging
@@ -20,9 +26,11 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 
 DEFAULT_CONFIG_PATH = "/etc/raspi-pwm-fan.conf"
@@ -43,10 +51,93 @@ HW_PWM_PINS: dict[int, tuple[int, int, str, str]] = {
     19: (2, 1, "a5", "PWM0_1"),
 }
 
+# Linux GPIO character device ABI v2 (<linux/gpio.h>) definitions
+_GPIO_MAX_NAME_SIZE = 32
+_GPIO_V2_LINES_MAX = 64
+_GPIO_V2_LINE_NUM_ATTRS_MAX = 10
+
+_GPIO_V2_LINE_FLAG_INPUT = 1 << 2
+_GPIO_V2_LINE_FLAG_EDGE_FALLING = 1 << 5
+_GPIO_V2_LINE_FLAG_BIAS_PULL_UP = 1 << 8
+_GPIO_V2_LINE_ATTR_ID_DEBOUNCE = 3
+_GPIO_V2_EVENT_SIZE = 48
+_GPIO_V2_EVENT_FMT = "<QIIII24x"  # timestamp_ns, id, offset, seqno, line_seqno
+
+
+class _GpioChipInfo(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char * _GPIO_MAX_NAME_SIZE),
+        ("label", ctypes.c_char * _GPIO_MAX_NAME_SIZE),
+        ("lines", ctypes.c_uint32),
+    ]
+
+
+class _GpioV2LineAttributeUnion(ctypes.Union):
+    _fields_ = [
+        ("flags", ctypes.c_uint64),
+        ("values", ctypes.c_uint64),
+        ("debounce_period_us", ctypes.c_uint32),
+    ]
+
+
+class _GpioV2LineAttribute(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [
+        ("id", ctypes.c_uint32),
+        ("padding", ctypes.c_uint32),
+        ("u", _GpioV2LineAttributeUnion),
+    ]
+
+
+class _GpioV2LineConfigAttribute(ctypes.Structure):
+    _fields_ = [
+        ("attr", _GpioV2LineAttribute),
+        ("mask", ctypes.c_uint64),
+    ]
+
+
+class _GpioV2LineConfig(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint64),
+        ("num_attrs", ctypes.c_uint32),
+        ("padding", ctypes.c_uint32 * 5),
+        ("attrs", _GpioV2LineConfigAttribute * _GPIO_V2_LINE_NUM_ATTRS_MAX),
+    ]
+
+
+class _GpioV2LineRequest(ctypes.Structure):
+    _fields_ = [
+        ("offsets", ctypes.c_uint32 * _GPIO_V2_LINES_MAX),
+        ("consumer", ctypes.c_char * _GPIO_MAX_NAME_SIZE),
+        ("config", _GpioV2LineConfig),
+        ("num_lines", ctypes.c_uint32),
+        ("event_buffer_size", ctypes.c_uint32),
+        ("padding", ctypes.c_uint32 * 5),
+        ("fd", ctypes.c_int32),
+    ]
+
+
+def _linux_ioctl(direction: int, magic: int, nr: int, size: int) -> int:
+    return (direction << 30) | (size << 16) | (magic << 8) | nr
+
+
+_GPIO_GET_CHIPINFO_IOCTL = _linux_ioctl(2, 0xB4, 0x01, ctypes.sizeof(_GpioChipInfo))
+_GPIO_V2_GET_LINE_IOCTL = _linux_ioctl(3, 0xB4, 0x07, ctypes.sizeof(_GpioV2LineRequest))
+
+
+def _parse_optional_gpio_pin(raw: str) -> int | None:
+    val = raw.strip().lower()
+    if val in ("", "none", "off", "false", "disabled", "0", "-1"):
+        return None
+    return int(val)
+
 
 @dataclass
 class FanConfig:
     gpio_pin: int = 18
+    tach_gpio_pin: int | None = 17
+    tach_pulses_per_rev: int = 2
+    tach_debounce_us: int = 250
     frequency_hz: int = 25000
     polarity: str = "normal"
     auto_persist_boot_config: bool = True
@@ -54,7 +145,7 @@ class FanConfig:
     temp_off: float = 37.0
     temp_start: float = 40.0
     temp_max: float = 75.0
-    min_duty: float = 25.0
+    min_duty: float = 30.0
     max_duty: float = 100.0
     kickstart_duty: float = 70.0
     kickstart_ms: int = 400
@@ -75,6 +166,10 @@ class FanConfig:
             return cfg
         sec = parser["fan"]
         cfg.gpio_pin = sec.getint("gpio_pin", cfg.gpio_pin)
+        if "tach_gpio_pin" in sec:
+            cfg.tach_gpio_pin = _parse_optional_gpio_pin(sec.get("tach_gpio_pin", ""))
+        cfg.tach_pulses_per_rev = sec.getint("tach_pulses_per_rev", cfg.tach_pulses_per_rev)
+        cfg.tach_debounce_us = sec.getint("tach_debounce_us", cfg.tach_debounce_us)
         cfg.frequency_hz = sec.getint("frequency_hz", cfg.frequency_hz)
         cfg.polarity = sec.get("polarity", cfg.polarity).strip()
         cfg.auto_persist_boot_config = sec.getboolean(
@@ -101,6 +196,23 @@ class FanConfig:
             raise ValueError(
                 f"Unsupported hardware PWM GPIO {self.gpio_pin}; "
                 f"supported BCM pins: {sorted(HW_PWM_PINS.keys())}"
+            )
+        if self.tach_gpio_pin is not None:
+            if not (1 <= self.tach_gpio_pin <= 57):
+                raise ValueError(
+                    f"tach_gpio_pin must be in [1, 57] or 'none', got {self.tach_gpio_pin}"
+                )
+            if self.tach_gpio_pin == self.gpio_pin:
+                raise ValueError(
+                    f"tach_gpio_pin ({self.tach_gpio_pin}) cannot be the same as PWM gpio_pin"
+                )
+        if not (1 <= self.tach_pulses_per_rev <= 16):
+            raise ValueError(
+                f"tach_pulses_per_rev must be in [1, 16], got {self.tach_pulses_per_rev}"
+            )
+        if not (0 <= self.tach_debounce_us <= 10_000):
+            raise ValueError(
+                f"tach_debounce_us must be in [0, 10000], got {self.tach_debounce_us}"
             )
         if not (10 <= self.frequency_hz <= 100_000):
             raise ValueError(f"frequency_hz must be in [10, 100000], got {self.frequency_hz}")
@@ -448,6 +560,205 @@ class HardwarePWM:
         return clamped
 
 
+class GpioTachometer:
+    """Zero-dependency Linux GPIO v2 character device tachometer reader (hardware edge interrupts)."""
+
+    WINDOW_NS = 1_200_000_000  # 1.2s sliding timestamp window
+    STALL_TIMEOUT_NS = 1_500_000_000  # 1.5s without falling edges => 0 RPM
+
+    def __init__(
+        self,
+        gpio_pin: int,
+        pulses_per_rev: int = 2,
+        debounce_us: int = 250,
+        quiet_ready: bool = False,
+    ) -> None:
+        self.gpio_pin = gpio_pin
+        self.pulses_per_rev = pulses_per_rev
+        self.debounce_us = debounce_us
+        self.min_edge_interval_ns = max(debounce_us, 100) * 1000
+        self.chip_path, self.chip_label = self.find_soc_gpiochip(gpio_pin)
+        self.line_fd: int | None = None
+        self._kernel_debounce: bool = False
+        self._samples: deque[tuple[int, int]] = deque()
+        self._sw_seq: int = 0
+        self.has_seen_pulses: bool = False
+
+        self._open_line()
+        ready_lvl = logging.DEBUG if quiet_ready else logging.INFO
+        logging.log(
+            ready_lvl,
+            "[READY] Tachometer input: %s (%s) GPIO%d (3.3V pull-up, %d pulses/rev, debounce=%dus)",
+            self.chip_path,
+            self.chip_label,
+            self.gpio_pin,
+            self.pulses_per_rev,
+            self.debounce_us,
+        )
+
+    @staticmethod
+    def find_soc_gpiochip(gpio_pin: int) -> tuple[str, str]:
+        candidates: list[tuple[str, str, int]] = []
+        for path in sorted(glob.glob("/dev/gpiochip*")):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                info = _GpioChipInfo()
+                fcntl.ioctl(fd, _GPIO_GET_CHIPINFO_IOCTL, info)
+                label = info.label.decode("utf-8", errors="replace").rstrip("\x00")
+                lines = int(info.lines)
+                if lines > gpio_pin:
+                    candidates.append((path, label, lines))
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+
+        for path, label, _ in candidates:
+            if any(k in label for k in ("pinctrl-bcm2711", "pinctrl-bcm2835", "pinctrl-rp1")):
+                return path, label
+        for path, label, _ in candidates:
+            if "exp-gpio" not in label:
+                return path, label
+        if candidates:
+            return candidates[0][0], candidates[0][1]
+        raise RuntimeError(f"No /dev/gpiochip* device found for BCM GPIO {gpio_pin}")
+
+    def _build_request(self, with_debounce: bool) -> _GpioV2LineRequest:
+        req = _GpioV2LineRequest()
+        req.offsets[0] = self.gpio_pin
+        req.consumer = b"raspi-pwm-fan"
+        req.num_lines = 1
+        req.event_buffer_size = 512
+        req.config.flags = (
+            _GPIO_V2_LINE_FLAG_INPUT
+            | _GPIO_V2_LINE_FLAG_EDGE_FALLING
+            | _GPIO_V2_LINE_FLAG_BIAS_PULL_UP
+        )
+        if with_debounce and self.debounce_us > 0:
+            req.config.num_attrs = 1
+            req.config.attrs[0].attr.id = _GPIO_V2_LINE_ATTR_ID_DEBOUNCE
+            req.config.attrs[0].attr.debounce_period_us = self.debounce_us
+            req.config.attrs[0].mask = 1
+        else:
+            req.config.num_attrs = 0
+        return req
+
+    def _open_line(self) -> None:
+        chip_fd = os.open(self.chip_path, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            req = self._build_request(with_debounce=self.debounce_us > 0)
+            try:
+                fcntl.ioctl(chip_fd, _GPIO_V2_GET_LINE_IOCTL, req)
+                self._kernel_debounce = self.debounce_us > 0
+            except OSError as exc:
+                if self.debounce_us > 0 and exc.errno in (errno.EINVAL, errno.ENOTSUP):
+                    req = self._build_request(with_debounce=False)
+                    fcntl.ioctl(chip_fd, _GPIO_V2_GET_LINE_IOCTL, req)
+                    self._kernel_debounce = False
+                else:
+                    raise
+        finally:
+            os.close(chip_fd)
+
+        if req.fd < 0:
+            raise RuntimeError(f"GPIO_V2_GET_LINE_IOCTL returned invalid fd {req.fd}")
+        os.set_blocking(req.fd, False)
+        self.line_fd = req.fd
+
+    def drain(self) -> None:
+        if self.line_fd is None:
+            return
+        while True:
+            try:
+                buf = os.read(self.line_fd, _GPIO_V2_EVENT_SIZE * 256)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not buf:
+                break
+            limit = (len(buf) // _GPIO_V2_EVENT_SIZE) * _GPIO_V2_EVENT_SIZE
+            for off in range(0, limit, _GPIO_V2_EVENT_SIZE):
+                ts_ns, _ev_id, _line_off, _seq, line_seq = struct.unpack_from(
+                    _GPIO_V2_EVENT_FMT, buf, off
+                )
+                if self._kernel_debounce:
+                    self._samples.append((ts_ns, int(line_seq)))
+                else:
+                    if self._samples and (ts_ns - self._samples[-1][0]) < self.min_edge_interval_ns:
+                        continue
+                    self._sw_seq += 1
+                    self._samples.append((ts_ns, self._sw_seq))
+
+        # Bound memory while preserving at least 2 recent samples for very low RPM
+        if len(self._samples) > 2:
+            cutoff = self._samples[-1][0] - self.WINDOW_NS
+            while len(self._samples) > 2 and self._samples[0][0] < cutoff:
+                self._samples.popleft()
+
+    def reset_samples(self) -> None:
+        self.drain()
+        self._samples.clear()
+
+    def read_rpm(self) -> int:
+        self.drain()
+        if len(self._samples) < 2:
+            return 0
+        now_ns = time.monotonic_ns()
+        last_ts, last_seq = self._samples[-1]
+        if (now_ns - last_ts) > self.STALL_TIMEOUT_NS:
+            self._samples.clear()
+            return 0
+
+        cutoff = last_ts - self.WINDOW_NS
+        while len(self._samples) > 2 and self._samples[0][0] < cutoff:
+            self._samples.popleft()
+
+        first_ts, first_seq = self._samples[0]
+        if (now_ns - first_ts) > (self.STALL_TIMEOUT_NS * 2):
+            return 0
+        dt_ns = last_ts - first_ts
+        intervals = last_seq - first_seq
+        if dt_ns <= 0 or intervals <= 0:
+            return 0
+
+        freq_hz = intervals / (dt_ns / 1_000_000_000.0)
+        rpm = round((freq_hz * 60.0) / self.pulses_per_rev)
+        if rpm > 0:
+            self.has_seen_pulses = True
+        return rpm
+
+    def close(self) -> None:
+        if self.line_fd is not None:
+            try:
+                os.close(self.line_fd)
+            except OSError:
+                pass
+            self.line_fd = None
+
+
+def open_tachometer_optional(cfg: FanConfig, quiet_ready: bool = False) -> GpioTachometer | None:
+    if cfg.tach_gpio_pin is None:
+        return None
+    try:
+        return GpioTachometer(
+            cfg.tach_gpio_pin,
+            pulses_per_rev=cfg.tach_pulses_per_rev,
+            debounce_us=cfg.tach_debounce_us,
+            quiet_ready=quiet_ready,
+        )
+    except Exception as exc:
+        logging.warning(
+            "[WARN] Tachometer on BCM GPIO %d unavailable (%s); continuing without RPM telemetry",
+            cfg.tach_gpio_pin,
+            exc,
+        )
+        return None
+
+
 def ensure_environment_ready(cfg: FanConfig, quiet_ready: bool = False) -> HardwarePWM:
     """Validate thermal sensor + prepare all hardware PWM prerequisites."""
     if not os.path.isfile(cfg.thermal_path):
@@ -472,15 +783,26 @@ def ensure_environment_ready(cfg: FanConfig, quiet_ready: bool = False) -> Hardw
 
 
 class SteplessController:
-    """Maps temperature to PWM duty cycle with hysteresis, smooth curve, and slew limit."""
+    """Maps temperature to PWM duty cycle with hysteresis, smooth curve, slew limit, and RPM check."""
 
-    def __init__(self, cfg: FanConfig, pwm: HardwarePWM) -> None:
+    STALL_ALARM_SEC = 5.0
+
+    def __init__(
+        self,
+        cfg: FanConfig,
+        pwm: HardwarePWM,
+        tach: GpioTachometer | None = None,
+    ) -> None:
         self.cfg = cfg
         self.pwm = pwm
+        self.tach = tach
         self.ema_temp: float | None = None
         self.spinning: bool = False
         self.applied_duty: float = 0.0
         self.start_ts: float = time.time()
+        self._stall_sec: float = 0.0
+        self.stalled: bool = False
+        self._logged_tach_lock: bool = False
 
     def _shape_curve(self, ratio: float) -> float:
         x = max(0.0, min(1.0, ratio))
@@ -519,7 +841,7 @@ class SteplessController:
         shaped = self._shape_curve(ratio)
         return self.cfg.min_duty + shaped * (self.cfg.max_duty - self.cfg.min_duty)
 
-    def step(self, dt: float) -> dict[str, float | bool | str]:
+    def step(self, dt: float) -> dict[str, float | int | bool | str | None]:
         raw_temp = read_cpu_temp(self.cfg.thermal_path)
         if self.ema_temp is None:
             self.ema_temp = raw_temp
@@ -535,6 +857,8 @@ class SteplessController:
             if self.cfg.kickstart_ms > 0 and target < self.cfg.kickstart_duty:
                 self.pwm.set_duty(self.cfg.kickstart_duty)
                 time.sleep(self.cfg.kickstart_ms / 1000.0)
+                if self.tach is not None:
+                    self.tach.drain()
             next_duty = target
         elif target == 0.0 or self.ema_temp >= self.cfg.temp_max:
             next_duty = target
@@ -547,7 +871,39 @@ class SteplessController:
                 next_duty = target
 
         self.applied_duty = self.pwm.set_duty(next_duty)
-        status = {
+        rpm: int | None = self.tach.read_rpm() if self.tach is not None else None
+        tach_active = bool(self.tach is not None and self.tach.has_seen_pulses)
+
+        if tach_active and not self._logged_tach_lock and rpm is not None and rpm > 0:
+            self._logged_tach_lock = True
+            logging.info(
+                "Tachometer active on BCM GPIO %d: %d RPM (PWM duty=%.1f%%)",
+                self.cfg.tach_gpio_pin,
+                rpm,
+                self.applied_duty,
+            )
+
+        if tach_active and self.spinning and self.applied_duty >= self.cfg.min_duty and rpm == 0:
+            self._stall_sec += dt
+            if self._stall_sec >= self.STALL_ALARM_SEC and not self.stalled:
+                self.stalled = True
+                logging.warning(
+                    "Fan stall detected on GPIO%d: PWM duty=%.1f%% but tachometer reads 0 RPM!",
+                    self.cfg.tach_gpio_pin,
+                    self.applied_duty,
+                )
+        else:
+            if self.stalled and rpm is not None and rpm > 0:
+                logging.info(
+                    "Fan rotation recovered on GPIO%d: %d RPM (PWM duty=%.1f%%)",
+                    self.cfg.tach_gpio_pin,
+                    rpm,
+                    self.applied_duty,
+                )
+            self._stall_sec = 0.0
+            self.stalled = False
+
+        status: dict[str, float | int | bool | str | None] = {
             "timestamp": round(time.time(), 2),
             "uptime_sec": round(time.time() - self.start_ts, 1),
             "raw_temp_c": round(raw_temp, 2),
@@ -555,6 +911,10 @@ class SteplessController:
             "target_duty_pct": round(target, 2),
             "applied_duty_pct": round(self.applied_duty, 2),
             "spinning": self.spinning,
+            "rpm": rpm,
+            "tach_gpio_pin": self.cfg.tach_gpio_pin,
+            "tach_active": tach_active,
+            "stalled": self.stalled,
             "gpio_pin": self.cfg.gpio_pin,
             "frequency_hz": self.cfg.frequency_hz,
             "curve": self.cfg.curve,
@@ -569,6 +929,7 @@ class SteplessController:
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(status, f, indent=2)
+            os.chmod(tmp_path, 0o644)
             os.replace(tmp_path, RUNTIME_STATUS_PATH)
         except OSError:
             pass
@@ -618,24 +979,41 @@ class SystemdNotifier:
             self.sock = None
 
 
-def format_systemd_status(st: dict[str, float | bool | str], cfg: FanConfig) -> str:
-    raw_t = float(st["raw_temp_c"])
-    ema_t = float(st["ema_temp_c"])
-    applied = float(st["applied_duty_pct"])
-    target = float(st["target_duty_pct"])
+def format_systemd_status(st: dict[str, float | int | bool | str | None], cfg: FanConfig) -> str:
+    raw_t = float(st["raw_temp_c"] or 0.0)
+    ema_t = float(st["ema_temp_c"] or 0.0)
+    applied = float(st["applied_duty_pct"] or 0.0)
+    target = float(st["target_duty_pct"] or 0.0)
     spinning = bool(st["spinning"])
+    rpm = st.get("rpm")
+    tach_active = bool(st.get("tach_active"))
+    stalled = bool(st.get("stalled"))
     freq_str = (
         f"{cfg.frequency_hz // 1000}kHz"
         if cfg.frequency_hz >= 1000 and cfg.frequency_hz % 1000 == 0
         else f"{cfg.frequency_hz}Hz"
     )
 
+    rpm_suffix = ""
+    if isinstance(rpm, int):
+        if stalled:
+            rpm_suffix = " (0 RPM STALL!)"
+        elif rpm > 0:
+            rpm_suffix = f" ({rpm} RPM)"
+        elif tach_active:
+            rpm_suffix = " (0 RPM)"
+
     if not spinning or applied <= 0.01:
-        fan_str = f"idle 0% (start >={cfg.temp_start:.0f}C)"
+        if isinstance(rpm, int) and rpm > 0:
+            fan_str = f"idle 0% ({rpm} RPM coasting, start >={cfg.temp_start:.0f}C)"
+        elif tach_active:
+            fan_str = f"idle 0% (0 RPM, start >={cfg.temp_start:.0f}C)"
+        else:
+            fan_str = f"idle 0% (start >={cfg.temp_start:.0f}C)"
     elif abs(target - applied) >= 0.5:
-        fan_str = f"{applied:.1f}% -> {target:.1f}%"
+        fan_str = f"{applied:.1f}% -> {target:.1f}%{rpm_suffix}"
     else:
-        fan_str = f"{applied:.1f}%"
+        fan_str = f"{applied:.1f}%{rpm_suffix}"
 
     return (
         f"CPU {raw_t:.1f}C (avg {ema_t:.1f}C) | Fan {fan_str} | "
@@ -647,6 +1025,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     cfg = FanConfig.load(args.config)
     logging.info("Checking hardware PWM prerequisites for BCM GPIO %d...", cfg.gpio_pin)
     ensure_environment_ready(cfg)
+    tach = open_tachometer_optional(cfg, quiet_ready=False)
+    if tach is not None:
+        tach.close()
     logging.info("All hardware PWM prerequisites are ready.")
     return 0
 
@@ -656,7 +1037,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     notifier = SystemdNotifier()
     notifier.set_status(f"Preparing hardware PWM on GPIO{cfg.gpio_pin}...")
     pwm = ensure_environment_ready(cfg, quiet_ready=True)
-    ctrl = SteplessController(cfg, pwm)
+    tach = open_tachometer_optional(cfg, quiet_ready=True)
+    ctrl = SteplessController(cfg, pwm, tach=tach)
 
     running = True
 
@@ -668,12 +1050,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    tach_desc = f"GPIO{cfg.tach_gpio_pin}" if tach is not None else "disabled"
     logging.info(
-        "Started raspi-pwm-fan on BCM GPIO %d (%s, %d Hz, curve=%s, "
+        "Started raspi-pwm-fan on BCM GPIO %d (%s, %d Hz, tach=%s, curve=%s, "
         "off=%.1fC, start=%.1fC, max=%.1fC, duty=%.0f%%..%.0f%%)",
         cfg.gpio_pin,
         pwm.pwm_dir,
         cfg.frequency_hz,
+        tach_desc,
         cfg.curve,
         cfg.temp_off,
         cfg.temp_start,
@@ -695,24 +1079,38 @@ def cmd_run(args: argparse.Namespace) -> int:
             notifier.set_status(format_systemd_status(st, cfg), ready=first_cycle)
             first_cycle = False
 
-            applied = float(st["applied_duty_pct"])
+            applied = float(st["applied_duty_pct"] or 0.0)
             if abs(applied - last_logged_duty) >= 5.0:
-                logging.info(
-                    "Temp=%.1fC (EMA=%.1fC) -> PWM duty=%.1f%%",
-                    st["raw_temp_c"],
-                    st["ema_temp_c"],
-                    applied,
-                )
+                rpm_val = st.get("rpm")
+                if isinstance(rpm_val, int) and (rpm_val > 0 or bool(st.get("tach_active"))):
+                    logging.info(
+                        "Temp=%.1fC (EMA=%.1fC) -> PWM duty=%.1f%% (%d RPM)",
+                        st["raw_temp_c"],
+                        st["ema_temp_c"],
+                        applied,
+                        rpm_val,
+                    )
+                else:
+                    logging.info(
+                        "Temp=%.1fC (EMA=%.1fC) -> PWM duty=%.1f%%",
+                        st["raw_temp_c"],
+                        st["ema_temp_c"],
+                        applied,
+                    )
                 last_logged_duty = applied
 
-            # Responsive sleep in small increments so SIGTERM exits promptly
+            # Responsive sleep in small increments so SIGTERM exits promptly and tach FIFO stays drained
             deadline = time.monotonic() + cfg.sample_interval
             while running and time.monotonic() < deadline:
                 time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
+                if tach is not None:
+                    tach.drain()
     except Exception as exc:
         logging.exception("Unhandled error in control loop; engaging 100%% fail-safe speed!")
         notifier.set_status(f"Fail-safe 100% ({type(exc).__name__}: {exc})")
         notifier.close()
+        if tach is not None:
+            tach.close()
         try:
             pwm.set_duty(100.0)
         except Exception:
@@ -721,6 +1119,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     logging.info("Applying safe exit duty cycle: %.1f%%", cfg.exit_duty)
     pwm.set_duty(cfg.exit_duty)
+    if tach is not None:
+        tach.close()
     notifier.set_status(f"Stopping, fallback duty set to {cfg.exit_duty:.1f}%", stopping=True)
     notifier.close()
     return 0
@@ -733,6 +1133,18 @@ def cmd_status(args: argparse.Namespace) -> int:
     alt_func, channel, _, expected_sig = HW_PWM_PINS[cfg.gpio_pin]
     boot_cfg = find_boot_config_path()
     pinmux = get_gpio_pinmux_state(cfg.gpio_pin)
+
+    rt: dict | None = None
+    rt_age: float = 1e9
+    if os.path.exists(RUNTIME_STATUS_PATH):
+        try:
+            with open(RUNTIME_STATUS_PATH, "r", encoding="utf-8") as f:
+                rt = json.load(f)
+            rt_age = time.time() - float(rt.get("timestamp", 0))
+        except Exception:
+            rt = None
+
+    daemon_fresh = rt is not None and rt_age < max(5.0, cfg.sample_interval * 3.0)
 
     print(f"CPU Temperature : {temp_c:.2f} C")
     print(f"Configured GPIO : BCM GPIO {cfg.gpio_pin} (PWM channel {channel}, {cfg.frequency_hz} Hz)")
@@ -765,18 +1177,57 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print("Sysfs PWM Chip  : NOT LOADED")
 
-    if os.path.exists(RUNTIME_STATUS_PATH):
+    if cfg.tach_gpio_pin is None:
+        print("Tachometer      : disabled")
+    elif daemon_fresh and rt is not None and rt.get("tach_gpio_pin") == cfg.tach_gpio_pin and rt.get("rpm") is not None:
+        rpm_val = int(rt["rpm"])
+        if rt.get("stalled"):
+            tach_note = "STALL DETECTED"
+        elif rpm_val > 0:
+            tach_note = "active"
+        elif rt.get("tach_active"):
+            tach_note = "stopped"
+        else:
+            tach_note = "no pulses detected"
+        print(
+            f"Tachometer      : BCM GPIO {cfg.tach_gpio_pin} | {rpm_val} RPM "
+            f"({tach_note}, {cfg.tach_pulses_per_rev} pulses/rev)"
+        )
+    else:
+        sampled_rpm: int | None = None
         try:
-            with open(RUNTIME_STATUS_PATH, "r", encoding="utf-8") as f:
-                rt = json.load(f)
-            age = time.time() - float(rt.get("timestamp", 0))
-            print(
-                f"Daemon Telemetry: EMA={rt.get('ema_temp_c')}C, "
-                f"target={rt.get('target_duty_pct')}%, applied={rt.get('applied_duty_pct')}%, "
-                f"spinning={rt.get('spinning')} (updated {age:.1f}s ago)"
+            tach = GpioTachometer(
+                cfg.tach_gpio_pin,
+                pulses_per_rev=cfg.tach_pulses_per_rev,
+                debounce_us=cfg.tach_debounce_us,
+                quiet_ready=True,
             )
+            try:
+                time.sleep(0.6)
+                sampled_rpm = tach.read_rpm()
+            finally:
+                tach.close()
         except Exception:
-            pass
+            sampled_rpm = None
+
+        if sampled_rpm is not None:
+            print(
+                f"Tachometer      : BCM GPIO {cfg.tach_gpio_pin} | {sampled_rpm} RPM "
+                f"(live sample, {cfg.tach_pulses_per_rev} pulses/rev)"
+            )
+        else:
+            print(
+                f"Tachometer      : BCM GPIO {cfg.tach_gpio_pin} "
+                f"({cfg.tach_pulses_per_rev} pulses/rev; run with sudo or start daemon to read RPM)"
+            )
+
+    if rt is not None:
+        rpm_field = f", rpm={rt.get('rpm')} RPM" if rt.get("rpm") is not None else ""
+        print(
+            f"Daemon Telemetry: EMA={rt.get('ema_temp_c')}C, "
+            f"target={rt.get('target_duty_pct')}%, applied={rt.get('applied_duty_pct')}%"
+            f"{rpm_field}, spinning={rt.get('spinning')} (updated {rt_age:.1f}s ago)"
+        )
     return 0
 
 
@@ -791,12 +1242,24 @@ def cmd_set(args: argparse.Namespace) -> int:
 def cmd_test(args: argparse.Namespace) -> int:
     cfg = FanConfig.load(args.config)
     pwm = ensure_environment_ready(cfg)
+    tach = open_tachometer_optional(cfg, quiet_ready=True)
     steps = [30.0, 60.0, 100.0, 40.0]
     print(f"Running PWM fan ramp test on BCM GPIO {cfg.gpio_pin} ({cfg.frequency_hz} Hz)...")
-    for d in steps:
-        pwm.set_duty(d)
-        print(f"  -> Duty cycle: {d:.0f}% (holding 2.5s)")
-        time.sleep(2.5)
+    try:
+        for d in steps:
+            pwm.set_duty(d)
+            if tach is not None:
+                time.sleep(1.5)
+                tach.reset_samples()
+                time.sleep(1.0)
+                rpm = tach.read_rpm()
+                print(f"  -> Duty cycle: {d:.0f}% (held 2.5s) -> {rpm} RPM")
+            else:
+                print(f"  -> Duty cycle: {d:.0f}% (holding 2.5s)")
+                time.sleep(2.5)
+    finally:
+        if tach is not None:
+            tach.close()
     print("Ramp test finished.")
     return 0
 
@@ -814,7 +1277,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
     sub.add_parser("prepare", help="Check and auto-configure all hardware PWM prerequisites")
     sub.add_parser("run", help="Run continuous stepless fan control daemon (default)")
-    sub.add_parser("status", help="Show current CPU temperature and hardware PWM status")
+    sub.add_parser("status", help="Show current CPU temperature, PWM state, and fan RPM")
 
     p_set = sub.add_parser("set", help="Manually set PWM duty cycle percentage (0-100)")
     p_set.add_argument("duty", type=float, help="Duty cycle percentage (0..100)")
