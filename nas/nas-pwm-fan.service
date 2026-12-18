@@ -1,0 +1,16 @@
+[Unit]
+Description=x86 NAS Multi-Zone (CPU/HDD/NVMe) Hardware PWM Fan Controller
+After=local-fs.target lm-sensors.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 /usr/local/bin/nas-pwm-fan -c /etc/nas-pwm-fan.conf run
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

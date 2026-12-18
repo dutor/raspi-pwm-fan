@@ -1,12 +1,79 @@
-# Raspberry Pi 4B Hardware PWM Stepless Fan Controller
+# Hardware PWM Stepless Fan Controllers (Raspberry Pi & x86 NAS)
 
-A stepless PWM fan control daemon powered by the Raspberry Pi 4B (BCM2711) native hardware PWM controller (`fe20c000.pwm` / `/sys/class/pwm`) and Linux GPIO v2 character device (`/dev/gpiochip*`) edge-interrupt **Tachometer (`RPM`) telemetry**, featuring **25 kHz zero-CPU-overhead, whine-free** operation with zero third-party Python dependencies.
+Zero-dependency Python 3 `systemd` hardware PWM stepless fan control daemons for **Raspberry Pi 4B** (`/sys/class/pwm` + GPIO v2 edge-interrupt tachometer) and **x86 Linux / fnOS NAS** (`/sys/class/hwmon` Super I/O multi-zone CPU + SATA HDD + NVMe thermal management).
 
-## 1. Hardware Wiring
+## Repository Layout
 
-![Raspberry Pi 4B 25 kHz Hardware PWM Fan Wiring](./rpi4b_pwm_fan_wiring.jpg)
+| Directory | Service / CLI | Target Hardware | Thermal Inputs | PWM & Tachometer Backend |
+| :--- | :--- | :--- | :--- | :--- |
+| [`raspi/`](./raspi) | `raspi-pwm-fan` | Raspberry Pi 4B (`BCM2711`) | SoC CPU (`thermal_zone0`) | `/sys/class/pwm` (`25 kHz`) + `/dev/gpiochip*` (`GPIO_V2`) |
+| [`nas/`](./nas) | `nas-pwm-fan` | x86 Linux / fnOS NAS (e.g., `i3-N305` + `IT8613E`) | Multi-zone `max(CPU, SATA HDD, NVMe)` | Dynamic `/sys/class/hwmon` (`pwmN` + `fanN_input`) |
 
-### 3-Wire / 4-Wire 5V PWM Fan Connection (`GPIO 18` PWM + Optional `GPIO 17` Tach)
+## Quick Installation (Auto-Detecting)
+
+At the repository root, `install.sh` automatically detects whether it is running on a **Raspberry Pi** or an **x86 / `hwmon` NAS** (you can also pass `raspi` or `nas` explicitly):
+
+```bash
+chmod +x install.sh
+sudo ./install.sh              # Auto-detects platform (raspi or nas)
+sudo ./install.sh raspi        # Explicitly install Raspberry Pi controller
+sudo ./install.sh nas          # Explicitly install x86 NAS multi-zone controller
+```
+
+Pass `--overwrite-config` to replace an existing `/etc/raspi-pwm-fan.conf` or `/etc/nas-pwm-fan.conf`.
+
+---
+
+## Part A: x86 Linux / fnOS NAS Multi-Zone Controller ([`nas/`](./nas))
+
+Designed for DIY x86 NAS builds (such as Intel `i3-N305` boards with `IT8613E` / `NCT6775` Super I/O chips running Debian / fnOS) where standard `lm-sensors` `fancontrol` breaks across reboots and cannot combine heterogeneous thermal zones.
+
+### Key Capabilities
+
+1. **Dynamic `hwmon` Resolution & Delayed-Driver Self-Healing**: Resolves `/sys/class/hwmon/hwmon*/name` by driver name (`it8613`, `coretemp`/`k10temp`, `drivetemp`, `nvme`) on **every control cycle**. Survives `hwmonX` index shifts after kernel updates as well as late out-of-tree driver reloads (such as fnOS App Center's `ite-it87_driver` unloading and reloading `it87.ko` ~60 seconds after boot).
+2. **Independent Multi-Zone Curves (`PWM = max(PWM_cpu, PWM_hdd, PWM_nvme)`)**:
+   - **CPU (`coretemp` / `k10temp`)**: Tracks maximum across Package and all cores (`42°C .. 72°C` default).
+   - **SATA/SAS Mechanical HDDs (`drivetemp`)**: Automatically resolves block device names (`sda`, `sdb`, ...) and uses a lower, HDD-safe thermal window (`36°C .. 48°C` default).
+   - **NVMe SSD (`nvme`)**: Tracks the `Composite` SMART temperature (`46°C .. 68°C` default), ignoring uncalibrated `Sensor 1` controller die hotspots.
+3. **Calibrated Low-Noise Idle & Anti-Stall Protection**: Smooth Hermite S-curve (`scurve`), EMA temperature filtering, fast ramp-up / gentle glide-down stepping, cold-start kickstart boost (`kickstart_pwm`) whenever `fanN_input` drops below `min_running_rpm`, and automatic restoration of hardware SmartGuardian mode (`pwmN_enable=2`) on service shutdown.
+4. **Zero-Dependency `systemd` `sd_notify` Integration**: `systemctl status nas-pwm-fan` displays live per-zone temperatures, PWM duty, active zone, and fan RPM.
+
+### Common Operations (`nas-pwm-fan`)
+
+```bash
+# Check service status via systemd (Status line shows live CPU/HDD/NVMe temps, PWM, and RPM)
+systemctl status nas-pwm-fan
+
+# Inspect all discovered thermal zones, individual drive temperatures, target PWM, and live RPM
+nas-pwm-fan status
+nas-pwm-fan rpm                # Print current live fan RPM only (add --raw for integer only)
+
+# Follow live service logs
+sudo journalctl -u nas-pwm-fan -f
+
+# Tune thermal curves or minimum idle PWM and restart to apply
+sudo vim /etc/nas-pwm-fan.conf
+sudo systemctl restart nas-pwm-fan
+
+# Manual speed override & stepped ramp calibration (stop the daemon first)
+sudo systemctl stop nas-pwm-fan
+sudo nas-pwm-fan test          # Stepped PWM ramp test with RPM readout
+sudo nas-pwm-fan set 36        # Lock raw PWM at 36/255 (~400 RPM) or percentage e.g. 'set 50%'
+sudo nas-pwm-fan restore       # Restore hardware automatic SmartGuardian mode (pwm_enable=2)
+sudo systemctl start nas-pwm-fan
+```
+
+---
+
+## Part B: Raspberry Pi 4B Hardware PWM Controller ([`raspi/`](./raspi))
+
+A stepless PWM fan control daemon powered by the Raspberry Pi 4B (`BCM2711`) native hardware PWM controller (`fe20c000.pwm` / `/sys/class/pwm`) and Linux GPIO v2 character device (`/dev/gpiochip*`) edge-interrupt **Tachometer (`RPM`) telemetry**, featuring **25 kHz zero-CPU-overhead, whine-free** operation.
+
+### 1. Hardware Wiring
+
+![Raspberry Pi 4B 25 kHz Hardware PWM Fan Wiring](./raspi/rpi4b_pwm_fan_wiring.jpg)
+
+#### 3-Wire / 4-Wire 5V PWM Fan Connection (`GPIO 18` PWM + Optional `GPIO 17` Tach)
 
 Orient the Raspberry Pi 4B with the **USB and Ethernet ports at the bottom** (microSD card slot at the top). On the 40-pin GPIO header along the right edge, power and PWM sit on the **outer even-numbered column**, while the optional 4-wire **Tachometer (`RPM`)** wire plugs into **Pin 11 (`GPIO 17`)** directly across from **Pin 12 (`GPIO 18`)**:
 
@@ -33,7 +100,7 @@ Orient the Raspberry Pi 4B with the **USB and Ethernet ports at the bottom** (mi
 
 > **Tip (Raspberry Pi 5 4-Pin `JST-SH` Fans)**: Fans built for the Raspberry Pi 5 dedicated 4-pin `JST-SH` header (`1:+5V Red`, `2:PWM Blue`, `3:GND Black`, `4:Tach Yellow`) use standard 3.3V-compatible open-collector `Tach` outputs and can be repinned into DuPont terminals directly onto **Pins 4, 6, 12, and 11** as shown above. If using a generic third-party 5V fan, verify with a multimeter that its floating `Tach` wire is open-collector (`<= 3.3V`) and does not internally pull up to `5V` before connecting to `GPIO 17`. For 3-wire fans without a `Tach` wire, leave **Pin 11** unconnected (or set `tach_gpio_pin = none`).
 
-### Alternative Supported Hardware PWM0 Pins
+#### Alternative Supported Hardware PWM0 Pins
 
 If **Pin 12 (`GPIO 18`)** is occupied by another peripheral (such as I2S audio), BCM2711 `PWM0` supports four hardware PWM pins. Change `gpio_pin` in `/etc/raspi-pwm-fan.conf` and restart the service (`ExecStartPre` automatically updates `dtoverlay=pwm` and switches the GPIO alternate function):
 
@@ -44,20 +111,15 @@ If **Pin 12 (`GPIO 18`)** is occupied by another peripheral (such as I2S audio),
 | `13` | **Pin 33** | `PWM0_1` (Channel 1) | `Alt0` (`func=4`) | Inner odd column |
 | `19` | **Pin 35** | `PWM0_1` (Channel 1) | `Alt5` (`func=2`) | Inner odd column |
 
-### Note on Standard 2-Wire DC Fans
+#### Note on Standard 2-Wire DC Fans
 
 > **Warning**: Do **not** connect the power leads of a standard **2-wire DC fan** directly to any GPIO pin. Raspberry Pi GPIO pins are 3.3V logic outputs rated for at most **16 mA**, and powering a fan motor from a GPIO pin will permanently damage the board.
 >
 > To drive a 2-wire 5V fan, connect fan `+` to **Pin 4 (`5V`)**, switch fan `-` to **Pin 6 (`GND`)** through a low-side N-channel MOSFET (e.g., `AO3400`, `2N7002`) or NPN transistor (e.g., `S8050` with a `1 kOhm` base resistor) controlled by **Pin 12 (`GPIO 18`)**, place a flyback diode (e.g., `1N4148` / `SS14`) across the fan terminals, and set `frequency_hz = 100` in `/etc/raspi-pwm-fan.conf`.
 
-## 2. Installation & Deployment
+### 2. Startup Self-Check (`raspi-pwm-fan`)
 
-```bash
-chmod +x install.sh
-sudo ./install.sh
-```
-
-The installer deploys the executable, configuration file, and systemd unit, then enables and starts `raspi-pwm-fan.service`. **On every startup (`ExecStartPre=... prepare`), the service automatically performs a 7-step hardware readiness check and self-repair**:
+On every startup (`ExecStartPre=... prepare`), `raspi-pwm-fan.service` automatically performs a 7-step hardware readiness check and self-repair:
 1. Verifies the CPU thermal sensor (`/sys/class/thermal/thermal_zone0/temp`).
 2. Checks whether `/boot/firmware/config.txt` persists `dtoverlay=pwm,pin=...,func=...` for the configured pin (automatically adds or updates it if missing or if `gpio_pin` changed).
 3. Checks whether the `pwm_bcm2835` kernel module is loaded (runs `modprobe` automatically if not).
@@ -66,7 +128,7 @@ The installer deploys the executable, configuration file, and systemd unit, then
 6. Ensures the `/sys/class/pwm/pwmchip*/pwm*` channel is exported and configured with the target period (`25 kHz`), polarity, and enabled state.
 7. Configures the optional tachometer GPIO line (`GPIO17` by default) via `/dev/gpiochip*` (`GPIO_V2_GET_LINE_IOCTL`) with internal `3.3V` pull-up bias, `250 us` glitch debounce, and falling-edge interrupt timestamps for real-time RPM and stall detection.
 
-## 3. Common Operations
+### 3. Common Operations (`raspi-pwm-fan`)
 
 ```bash
 # Check service status via systemd (Status line shows live CPU temp, smoothed temp, PWM duty, and RPM)
