@@ -8,9 +8,10 @@ every control cycle so kernel updates and delayed out-of-tree driver reloads
 (such as fnOS ite-it87_driver) never break fan control.
 
 Features independent per-zone thermal curves (taking the maximum cooling demand),
-EMA smoothing, asymmetric ramp-up/glide-down slew-rate control, cold-start and
-stall recovery boost, hardware SmartGuardian auto-mode fallback on exit, and
-zero-dependency systemd sd_notify integration.
+dual-rule CPU thermal evaluation (all-core average bulk heat + high-threshold
+single-core hotspot safety guard), EMA smoothing, asymmetric ramp-up/glide-down
+slew-rate control, cold-start and stall recovery boost, hardware SmartGuardian
+auto-mode fallback on exit, and zero-dependency systemd sd_notify integration.
 """
 
 from __future__ import annotations
@@ -40,6 +41,13 @@ class ZoneConfig:
 
 
 @dataclass
+class CpuZoneConfig(ZoneConfig):
+    mode: str = "avg_with_hotspot"  # avg_with_hotspot | max
+    hotspot_min: float = 78.0
+    hotspot_max: float = 95.0
+
+
+@dataclass
 class NasFanConfig:
     interval: float = 3.0
     ema_alpha: float = 0.35
@@ -48,17 +56,26 @@ class NasFanConfig:
     chip_name: str = "it8613"
     pwm_channel: int = 3
     fan_channel: int = 3
-    min_pwm: int = 36
+    min_pwm: int = 42
     max_pwm: int = 255
     kickstart_pwm: int = 55
-    min_running_rpm: int = 240
+    min_running_rpm: int = 260
     max_step_up: int = 40
     max_step_down: int = 8
     pwm_deadband: int = 2
     fallback_pwm: int = 80
     restore_mode: int = 2
 
-    cpu: ZoneConfig = field(default_factory=lambda: ZoneConfig(True, 42.0, 72.0))
+    cpu: CpuZoneConfig = field(
+        default_factory=lambda: CpuZoneConfig(
+            enabled=True,
+            temp_min=48.0,
+            temp_max=80.0,
+            mode="avg_with_hotspot",
+            hotspot_min=78.0,
+            hotspot_max=95.0,
+        )
+    )
     hdd: ZoneConfig = field(default_factory=lambda: ZoneConfig(True, 36.0, 48.0))
     nvme: ZoneConfig = field(default_factory=lambda: ZoneConfig(True, 46.0, 68.0))
 
@@ -91,7 +108,16 @@ class NasFanConfig:
             cfg.fallback_pwm = f.getint("fallback_pwm", cfg.fallback_pwm)
             cfg.restore_mode = f.getint("restore_mode", cfg.restore_mode)
 
-        for sec_name, zone_obj in (("cpu", cfg.cpu), ("hdd", cfg.hdd), ("nvme", cfg.nvme)):
+        if "cpu" in parser:
+            s = parser["cpu"]
+            cfg.cpu.enabled = s.getboolean("enabled", cfg.cpu.enabled)
+            cfg.cpu.mode = s.get("mode", cfg.cpu.mode).strip().lower()
+            cfg.cpu.temp_min = s.getfloat("temp_min", cfg.cpu.temp_min)
+            cfg.cpu.temp_max = s.getfloat("temp_max", cfg.cpu.temp_max)
+            cfg.cpu.hotspot_min = s.getfloat("hotspot_min", cfg.cpu.hotspot_min)
+            cfg.cpu.hotspot_max = s.getfloat("hotspot_max", cfg.cpu.hotspot_max)
+
+        for sec_name, zone_obj in (("hdd", cfg.hdd), ("nvme", cfg.nvme)):
             if sec_name in parser:
                 s = parser[sec_name]
                 zone_obj.enabled = s.getboolean("enabled", zone_obj.enabled)
@@ -104,6 +130,10 @@ class NasFanConfig:
     def validate(self) -> None:
         if self.curve not in ("linear", "scurve", "quadratic"):
             raise ValueError(f"Unsupported curve '{self.curve}' (choose linear, scurve, or quadratic)")
+        if self.cpu.mode not in ("avg_with_hotspot", "max"):
+            raise ValueError(
+                f"Unsupported [cpu] mode '{self.cpu.mode}' (choose avg_with_hotspot or max)"
+            )
         if not (0 <= self.min_pwm <= self.max_pwm <= 255):
             raise ValueError(f"Invalid PWM bounds: min_pwm={self.min_pwm}, max_pwm={self.max_pwm}")
         if not (0 <= self.fallback_pwm <= 255):
@@ -115,6 +145,10 @@ class NasFanConfig:
         for zname, z in (("cpu", self.cpu), ("hdd", self.hdd), ("nvme", self.nvme)):
             if z.temp_min >= z.temp_max:
                 raise ValueError(f"[{zname}] temp_min ({z.temp_min}) must be < temp_max ({z.temp_max})")
+        if self.cpu.hotspot_min >= self.cpu.hotspot_max:
+            raise ValueError(
+                f"[cpu] hotspot_min ({self.cpu.hotspot_min}) must be < hotspot_max ({self.cpu.hotspot_max})"
+            )
 
 
 @dataclass
@@ -269,6 +303,22 @@ def read_group_temps(sensors: list[tuple[str, str]]) -> list[tuple[str, float]]:
     return out
 
 
+def summarize_cpu_temps(
+    readings: list[tuple[str, float]]
+) -> tuple[float, int, str, float, list[tuple[str, float]]]:
+    """
+    Returns (core_avg_c, core_count, max_label, max_c, core_only_readings).
+    Excludes aggregate 'Package id *' sensors from the core average so the
+    hottest core is not double-counted, falling back to all CPU readings when
+    per-core 'Core *' labels are absent (e.g., AMD Tccd/Tdie sensors).
+    """
+    core_only = [(lbl, val) for lbl, val in readings if lbl.lower().startswith("core")]
+    avg_pool = core_only if core_only else readings
+    core_avg = sum(v for _, v in avg_pool) / len(avg_pool)
+    max_lbl, max_val = max(readings, key=lambda item: item[1])
+    return core_avg, len(avg_pool), max_lbl, max_val, avg_pool
+
+
 def compute_curve_pwm(
     temp: float,
     t_min: float,
@@ -340,12 +390,20 @@ def _load_active_daemon_status(max_age: float = 15.0) -> tuple[dict[str, object]
 
 def format_systemd_status(
     zone_temps: dict[str, float],
+    cpu_mode: str,
     applied_pwm: int,
     target_pwm: int,
     rpm: int | None,
     winning_zone: str,
 ) -> str:
-    z_parts = [f"{k.upper()} {v:.1f}C" for k, v in zone_temps.items()]
+    z_parts: list[str] = []
+    if "cpu_avg" in zone_temps and "cpu_max" in zone_temps and cpu_mode == "avg_with_hotspot":
+        z_parts.append(f"CPU avg {zone_temps['cpu_avg']:.1f}C (max {zone_temps['cpu_max']:.1f}C)")
+    elif "cpu_max" in zone_temps:
+        z_parts.append(f"CPU {zone_temps['cpu_max']:.1f}C")
+    for k in ("hdd", "nvme"):
+        if k in zone_temps:
+            z_parts.append(f"{k.upper()} {zone_temps[k]:.1f}C")
     z_str = " | ".join(z_parts) if z_parts else "No sensors"
     pct = applied_pwm / 255.0 * 100.0
     rpm_str = f", {rpm} RPM" if rpm is not None else ""
@@ -354,6 +412,13 @@ def format_systemd_status(
     else:
         pwm_str = f"PWM {applied_pwm}/255 ({pct:.1f}%{rpm_str}, zone={winning_zone})"
     return f"{z_str} | Fan {pwm_str}"
+
+
+def _update_ema(store: dict[str, float], key: str, raw_val: float, alpha: float) -> float:
+    prev = store.get(key)
+    ema_val = raw_val if prev is None else (alpha * raw_val + (1.0 - alpha) * prev)
+    store[key] = ema_val
+    return ema_val
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -374,12 +439,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    zone_defs = {
-        "cpu": cfg.cpu,
-        "hdd": cfg.hdd,
-        "nvme": cfg.nvme,
-    }
-
     ema_temps: dict[str, float] = {}
     current_pwm: int | None = None
     last_hwmon_dir: str | None = None
@@ -390,12 +449,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     last_heartbeat = 0.0
 
     logging.info(
-        "Started nas-pwm-fan: chip=%s pwm%d fan%d min_pwm=%d max_pwm=%d curve=%s interval=%.1fs",
+        "Started nas-pwm-fan: chip=%s pwm%d fan%d min_pwm=%d max_pwm=%d "
+        "cpu_mode=%s curve=%s interval=%.1fs",
         cfg.chip_name,
         cfg.pwm_channel,
         cfg.fan_channel,
         cfg.min_pwm,
         cfg.max_pwm,
+        cfg.cpu.mode,
         cfg.curve,
         cfg.interval,
     )
@@ -438,11 +499,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                     _write_int(fan_ctrl.pwm_path, current_pwm)
                 _write_int(fan_ctrl.enable_path, 1)
 
-            raw_groups = {
-                "cpu": read_group_temps(cpu_s),
-                "hdd": read_group_temps(hdd_s),
-                "nvme": read_group_temps(nvme_s),
-            }
+            cpu_readings = read_group_temps(cpu_s)
+            hdd_readings = read_group_temps(hdd_s)
+            nvme_readings = read_group_temps(nvme_s)
 
             any_valid_temp = False
             target_pwm = cfg.min_pwm
@@ -452,20 +511,85 @@ def cmd_run(args: argparse.Namespace) -> int:
             zone_ema_snapshot: dict[str, float] = {}
             zone_pwm_snapshot: dict[str, int] = {}
 
-            for zname in ("cpu", "hdd", "nvme"):
-                zcfg = zone_defs[zname]
-                readings = raw_groups[zname]
+            # 1. CPU evaluation (dual-rule avg_with_hotspot or classic max)
+            if cpu_readings:
+                any_valid_temp = True
+                raw_avg, _, _, raw_max, _ = summarize_cpu_temps(cpu_readings)
+                ema_avg = _update_ema(ema_temps, "cpu_avg", raw_avg, cfg.ema_alpha)
+                ema_max = _update_ema(ema_temps, "cpu_max", raw_max, cfg.ema_alpha)
+                zone_ema_snapshot["cpu_avg"] = round(ema_avg, 2)
+                zone_ema_snapshot["cpu_max"] = round(ema_max, 2)
+
+                if cfg.cpu.mode == "avg_with_hotspot":
+                    pwm_avg = (
+                        compute_curve_pwm(
+                            ema_avg,
+                            cfg.cpu.temp_min,
+                            cfg.cpu.temp_max,
+                            cfg.min_pwm,
+                            cfg.max_pwm,
+                            cfg.curve,
+                        )
+                        if cfg.cpu.enabled
+                        else cfg.min_pwm
+                    )
+                    pwm_hot = (
+                        compute_curve_pwm(
+                            ema_max,
+                            cfg.cpu.hotspot_min,
+                            cfg.cpu.hotspot_max,
+                            cfg.min_pwm,
+                            cfg.max_pwm,
+                            cfg.curve,
+                        )
+                        if cfg.cpu.enabled
+                        else cfg.min_pwm
+                    )
+                    zone_pwm_snapshot["cpu_avg"] = pwm_avg
+                    zone_pwm_snapshot["cpu_hotspot"] = pwm_hot
+                    cpu_pwm = max(pwm_avg, pwm_hot)
+                    cpu_zone_name = "cpu-hotspot" if pwm_hot > pwm_avg else "cpu"
+                    summary_parts.append(
+                        f"cpu_avg={ema_avg:.1f}C/max={ema_max:.1f}C(pwm={cpu_pwm})"
+                    )
+                    if cfg.cpu.enabled:
+                        if ema_avg >= cfg.cpu.temp_max or ema_max >= cfg.cpu.hotspot_max:
+                            hit_max = True
+                        if cpu_pwm > target_pwm:
+                            target_pwm = cpu_pwm
+                            winning_zone = cpu_zone_name
+                else:
+                    cpu_pwm = (
+                        compute_curve_pwm(
+                            ema_max,
+                            cfg.cpu.temp_min,
+                            cfg.cpu.temp_max,
+                            cfg.min_pwm,
+                            cfg.max_pwm,
+                            cfg.curve,
+                        )
+                        if cfg.cpu.enabled
+                        else cfg.min_pwm
+                    )
+                    zone_pwm_snapshot["cpu"] = cpu_pwm
+                    summary_parts.append(f"cpu={ema_max:.1f}C(pwm={cpu_pwm})")
+                    if cfg.cpu.enabled:
+                        if ema_max >= cfg.cpu.temp_max:
+                            hit_max = True
+                        if cpu_pwm > target_pwm:
+                            target_pwm = cpu_pwm
+                            winning_zone = "cpu"
+
+            # 2. Storage zones (SATA HDD & NVMe Composite)
+            for zname, zcfg, readings in (
+                ("hdd", cfg.hdd, hdd_readings),
+                ("nvme", cfg.nvme, nvme_readings),
+            ):
                 if not readings:
                     continue
                 any_valid_temp = True
                 raw_max = max(v for _, v in readings)
-                prev = ema_temps.get(zname)
-                ema_val = (
-                    raw_max
-                    if prev is None
-                    else (cfg.ema_alpha * raw_max + (1.0 - cfg.ema_alpha) * prev)
-                )
-                ema_temps[zname] = ema_val
+                ema_val = _update_ema(ema_temps, zname, raw_max, cfg.ema_alpha)
                 zone_ema_snapshot[zname] = round(ema_val, 2)
                 z_pwm = (
                     compute_curve_pwm(
@@ -533,7 +657,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                 current_pwm = next_pwm
 
             notifier.set_status(
-                format_systemd_status(zone_ema_snapshot, applied_pwm, target_pwm, rpm, winning_zone)
+                format_systemd_status(
+                    zone_ema_snapshot, cfg.cpu.mode, applied_pwm, target_pwm, rpm, winning_zone
+                )
             )
             _write_runtime_status(
                 {
@@ -545,6 +671,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "rpm": rpm,
                     "winning_zone": winning_zone,
                     "stalled": stalled,
+                    "cpu_mode": cfg.cpu.mode,
                     "ema_temps": zone_ema_snapshot,
                     "zone_pwms": zone_pwm_snapshot,
                 }
@@ -613,7 +740,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     rt, rt_age = _load_active_daemon_status(max_age=max(15.0, cfg.interval * 4.0))
 
     print(
-        f"Config        : {args.config} (curve={cfg.curve}, "
+        f"Config        : {args.config} (curve={cfg.curve}, cpu_mode={cfg.cpu.mode}, "
         f"min_pwm={cfg.min_pwm}, max_pwm={cfg.max_pwm})"
     )
     if fan_ctrl is not None:
@@ -632,20 +759,118 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print(f"Fan Hardware  : {cfg.chip_name} NOT FOUND in /sys/class/hwmon")
 
-    zones = [
-        ("cpu", "CPU", cpu_s, cfg.cpu),
-        ("hdd", "HDD", hdd_s, cfg.hdd),
-        ("nvme", "NVMe", nvme_s, cfg.nvme),
-    ]
     best_pwm = cfg.min_pwm
     best_zone = "idle"
     ema_map = rt.get("ema_temps", {}) if isinstance(rt, dict) else {}
 
-    print("-" * 76)
-    for key, title, sensors, zcfg in zones:
+    print("-" * 80)
+    cpu_readings = read_group_temps(cpu_s)
+    if not cpu_readings:
+        print(f"CPU           : no readings (enabled={cfg.cpu.enabled})")
+    else:
+        raw_avg, core_cnt, max_lbl, raw_max, core_pool = summarize_cpu_temps(cpu_readings)
+        core_detail = ", ".join(f"{k}={v:.1f}C" for k, v in core_pool[:8])
+        if len(core_pool) > 8:
+            core_detail += f" (+{len(core_pool) - 8} more)"
+
+        if cfg.cpu.mode == "avg_with_hotspot":
+            eff_avg = (
+                float(ema_map["cpu_avg"])
+                if isinstance(ema_map, dict) and "cpu_avg" in ema_map
+                else raw_avg
+            )
+            eff_max = (
+                float(ema_map["cpu_max"])
+                if isinstance(ema_map, dict) and "cpu_max" in ema_map
+                else raw_max
+            )
+            pwm_avg = (
+                compute_curve_pwm(
+                    eff_avg,
+                    cfg.cpu.temp_min,
+                    cfg.cpu.temp_max,
+                    cfg.min_pwm,
+                    cfg.max_pwm,
+                    cfg.curve,
+                )
+                if cfg.cpu.enabled
+                else cfg.min_pwm
+            )
+            pwm_hot = (
+                compute_curve_pwm(
+                    eff_max,
+                    cfg.cpu.hotspot_min,
+                    cfg.cpu.hotspot_max,
+                    cfg.min_pwm,
+                    cfg.max_pwm,
+                    cfg.curve,
+                )
+                if cfg.cpu.enabled
+                else cfg.min_pwm
+            )
+            avg_ema_note = (
+                f" (EMA {eff_avg:.1f}C)"
+                if isinstance(ema_map, dict) and "cpu_avg" in ema_map
+                else ""
+            )
+            max_ema_note = (
+                f" (EMA {eff_max:.1f}C)"
+                if isinstance(ema_map, dict) and "cpu_max" in ema_map
+                else ""
+            )
+            print(
+                f"CPU (avg)     : avg={raw_avg:4.1f}C{avg_ema_note} [{core_cnt} cores] | "
+                f"range=[{cfg.cpu.temp_min:.0f}..{cfg.cpu.temp_max:.0f}C] -> PWM={pwm_avg:3d} | {core_detail}"
+            )
+            print(
+                f"CPU (hotspot) : max={raw_max:4.1f}C{max_ema_note} [{max_lbl}] | "
+                f"range=[{cfg.cpu.hotspot_min:.0f}..{cfg.cpu.hotspot_max:.0f}C] -> PWM={pwm_hot:3d}"
+            )
+            if cfg.cpu.enabled:
+                if pwm_avg > best_pwm:
+                    best_pwm = pwm_avg
+                    best_zone = "cpu"
+                if pwm_hot > best_pwm:
+                    best_pwm = pwm_hot
+                    best_zone = "cpu-hotspot"
+        else:
+            eff_max = (
+                float(ema_map["cpu_max"])
+                if isinstance(ema_map, dict) and "cpu_max" in ema_map
+                else raw_max
+            )
+            pwm_max = (
+                compute_curve_pwm(
+                    eff_max,
+                    cfg.cpu.temp_min,
+                    cfg.cpu.temp_max,
+                    cfg.min_pwm,
+                    cfg.max_pwm,
+                    cfg.curve,
+                )
+                if cfg.cpu.enabled
+                else cfg.min_pwm
+            )
+            max_ema_note = (
+                f" (EMA {eff_max:.1f}C)"
+                if isinstance(ema_map, dict) and "cpu_max" in ema_map
+                else ""
+            )
+            print(
+                f"CPU           : max={raw_max:4.1f}C{max_ema_note} [{max_lbl}] | "
+                f"range=[{cfg.cpu.temp_min:.0f}..{cfg.cpu.temp_max:.0f}C] -> PWM={pwm_max:3d} | {core_detail}"
+            )
+            if cfg.cpu.enabled and pwm_max > best_pwm:
+                best_pwm = pwm_max
+                best_zone = "cpu"
+
+    for key, title, sensors, zcfg in (
+        ("hdd", "HDD", hdd_s, cfg.hdd),
+        ("nvme", "NVMe", nvme_s, cfg.nvme),
+    ):
         readings = read_group_temps(sensors)
         if not readings:
-            print(f"{title:6s}        : no readings (enabled={zcfg.enabled})")
+            print(f"{title:14s}: no readings (enabled={zcfg.enabled})")
             continue
         max_lbl, max_t = max(readings, key=lambda item: item[1])
         eff_t = float(ema_map[key]) if isinstance(ema_map, dict) and key in ema_map else max_t
@@ -661,13 +886,14 @@ def cmd_status(args: argparse.Namespace) -> int:
             detail += f" (+{len(readings) - 6} more)"
         ema_note = f" (EMA {eff_t:.1f}C)" if isinstance(ema_map, dict) and key in ema_map else ""
         print(
-            f"{title:6s}        : max={max_t:4.1f}C{ema_note} [{max_lbl}] | "
+            f"{title:14s}: max={max_t:4.1f}C{ema_note} [{max_lbl}] | "
             f"range=[{zcfg.temp_min:.0f}..{zcfg.temp_max:.0f}C] -> PWM={z_pwm:3d} | {detail}"
         )
         if zcfg.enabled and z_pwm > best_pwm:
             best_pwm = z_pwm
             best_zone = key
-    print("-" * 76)
+
+    print("-" * 80)
     print(f"Target Demand : PWM={best_pwm}/255 ({best_pwm / 255.0 * 100.0:.1f}%, active_zone={best_zone})")
 
     if rt is not None:

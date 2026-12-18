@@ -31,8 +31,8 @@ Designed for DIY x86 NAS builds (such as Intel `i3-N305` boards with `IT8613E` /
 ### Key Capabilities
 
 1. **Dynamic `hwmon` Resolution & Delayed-Driver Self-Healing**: Resolves `/sys/class/hwmon/hwmon*/name` by driver name (`it8613`, `coretemp`/`k10temp`, `drivetemp`, `nvme`) on **every control cycle**. Survives `hwmonX` index shifts after kernel updates as well as late out-of-tree driver reloads (such as fnOS App Center's `ite-it87_driver` unloading and reloading `it87.ko` ~60 seconds after boot).
-2. **Independent Multi-Zone Curves (`PWM = max(PWM_cpu, PWM_hdd, PWM_nvme)`)**:
-   - **CPU (`coretemp` / `k10temp`)**: Tracks maximum across Package and all cores (`42°C .. 72°C` default).
+2. **Independent Multi-Zone Curves (`PWM = max(PWM_cpu_avg, PWM_cpu_hotspot, PWM_hdd, PWM_nvme)`)**:
+   - **CPU (`coretemp` / `k10temp`)**: Dual-rule evaluation (`mode = avg_with_hotspot`): primary curve tracks **all-core average temperature** (`48°C .. 80°C` default) reflecting true bulk thermal wattage so single-core turbo spikes stay silent, paired with a high-threshold **single-core hotspot safety guard** (`78°C .. 95°C` default).
    - **SATA/SAS Mechanical HDDs (`drivetemp`)**: Automatically resolves block device names (`sda`, `sdb`, ...) and uses a lower, HDD-safe thermal window (`36°C .. 48°C` default).
    - **NVMe SSD (`nvme`)**: Tracks the `Composite` SMART temperature (`46°C .. 68°C` default), ignoring uncalibrated `Sensor 1` controller die hotspots.
 3. **Calibrated Low-Noise Idle & Anti-Stall Protection**: Smooth Hermite S-curve (`scurve`), EMA temperature filtering, fast ramp-up / gentle glide-down stepping, cold-start kickstart boost (`kickstart_pwm`) whenever `fanN_input` drops below `min_running_rpm`, and automatic restoration of hardware SmartGuardian mode (`pwmN_enable=2`) on service shutdown.
@@ -58,7 +58,7 @@ sudo systemctl restart nas-pwm-fan
 # Manual speed override & stepped ramp calibration (stop the daemon first)
 sudo systemctl stop nas-pwm-fan
 sudo nas-pwm-fan test          # Stepped PWM ramp test with RPM readout
-sudo nas-pwm-fan set 36        # Lock raw PWM at 36/255 (~400 RPM) or percentage e.g. 'set 50%'
+sudo nas-pwm-fan set 42        # Lock raw PWM at 42/255 (~450 RPM) or percentage e.g. 'set 50%'
 sudo nas-pwm-fan restore       # Restore hardware automatic SmartGuardian mode (pwm_enable=2)
 sudo systemctl start nas-pwm-fan
 ```
