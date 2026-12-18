@@ -76,7 +76,7 @@ class NasFanConfig:
             hotspot_max=95.0,
         )
     )
-    hdd: ZoneConfig = field(default_factory=lambda: ZoneConfig(True, 36.0, 48.0))
+    hdd: ZoneConfig = field(default_factory=lambda: ZoneConfig(True, 40.0, 52.0))
     nvme: ZoneConfig = field(default_factory=lambda: ZoneConfig(True, 46.0, 68.0))
 
     @classmethod
