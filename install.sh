@@ -21,6 +21,17 @@ fi
 
 install -m 0644 "${SCRIPT_DIR}/raspi-pwm-fan.service" /etc/systemd/system/raspi-pwm-fan.service
 
+# Grant invoking user direct access to /dev/gpiochip* (gpio on RPi OS, dialout on Ubuntu)
+# so 'raspi-pwm-fan status' and 'raspi-pwm-fan rpm' work without sudo when the service is stopped.
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    for grp in gpio dialout; do
+        if getent group "${grp}" >/dev/null 2>&1 && ! id -nG "${SUDO_USER}" | tr ' ' '\n' | grep -qx "${grp}"; then
+            usermod -aG "${grp}" "${SUDO_USER}"
+            echo "Added ${SUDO_USER} to '${grp}' group for direct /dev/gpiochip* access."
+        fi
+    done
+fi
+
 systemctl daemon-reload
 systemctl enable raspi-pwm-fan.service
 systemctl restart raspi-pwm-fan.service

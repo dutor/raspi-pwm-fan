@@ -599,9 +599,13 @@ class GpioTachometer:
     @staticmethod
     def find_soc_gpiochip(gpio_pin: int) -> tuple[str, str]:
         candidates: list[tuple[str, str, int]] = []
+        perm_err: PermissionError | None = None
         for path in sorted(glob.glob("/dev/gpiochip*")):
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            except PermissionError as exc:
+                perm_err = exc
+                continue
             except OSError:
                 continue
             try:
@@ -624,6 +628,8 @@ class GpioTachometer:
                 return path, label
         if candidates:
             return candidates[0][0], candidates[0][1]
+        if perm_err is not None:
+            raise perm_err
         raise RuntimeError(f"No /dev/gpiochip* device found for BCM GPIO {gpio_pin}")
 
     def _build_request(self, with_debounce: bool) -> _GpioV2LineRequest:
@@ -730,6 +736,27 @@ class GpioTachometer:
         if rpm > 0:
             self.has_seen_pulses = True
         return rpm
+
+    def sample_live_rpm(self, max_wait_sec: float = 0.75) -> int:
+        """Actively sample falling edges for up to max_wait_sec to measure live standalone RPM."""
+        self.reset_samples()
+        start = time.monotonic()
+        deadline = start + max_wait_sec
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            time.sleep(min(0.05, max(0.01, deadline - now)))
+            self.drain()
+            elapsed = time.monotonic() - start
+            # Fast exit when plenty of edges have arrived (>= 8 intervals over >= 0.35s)
+            if len(self._samples) >= 9 and elapsed >= 0.35:
+                if (self._samples[-1][0] - self._samples[0][0]) >= 300_000_000:
+                    break
+            # Fast exit when rotor is stopped (0 edges after 0.45s)
+            if len(self._samples) == 0 and elapsed >= 0.45:
+                return 0
+        return self.read_rpm()
 
     def close(self) -> None:
         if self.line_fd is not None:
@@ -904,6 +931,7 @@ class SteplessController:
             self.stalled = False
 
         status: dict[str, float | int | bool | str | None] = {
+            "pid": os.getpid(),
             "timestamp": round(time.time(), 2),
             "uptime_sec": round(time.time() - self.start_ts, 1),
             "raw_temp_c": round(raw_temp, 2),
@@ -933,6 +961,91 @@ class SteplessController:
             os.replace(tmp_path, RUNTIME_STATUS_PATH)
         except OSError:
             pass
+
+
+def _remove_runtime_status() -> None:
+    for path in (RUNTIME_STATUS_PATH, f"{RUNTIME_STATUS_PATH}.tmp"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _load_active_daemon_status(cfg: FanConfig) -> tuple[dict | None, float]:
+    if not os.path.exists(RUNTIME_STATUS_PATH):
+        return None, 1e9
+    try:
+        with open(RUNTIME_STATUS_PATH, "r", encoding="utf-8") as f:
+            rt = json.load(f)
+        age = time.time() - float(rt.get("timestamp", 0))
+        pid = int(rt.get("pid", 0))
+    except Exception:
+        return None, 1e9
+    max_age = max(5.0, cfg.sample_interval * 3.0)
+    if pid > 0 and not _is_pid_alive(pid):
+        return None, age
+    if age >= max_age:
+        return None, age
+    return rt, age
+
+
+def _measure_standalone_rpm(
+    cfg: FanConfig,
+    config_path: str,
+    allow_sudo_fallback: bool = True,
+) -> int | None:
+    if cfg.tach_gpio_pin is None:
+        return None
+    try:
+        tach = GpioTachometer(
+            cfg.tach_gpio_pin,
+            pulses_per_rev=cfg.tach_pulses_per_rev,
+            debounce_us=cfg.tach_debounce_us,
+            quiet_ready=True,
+        )
+        try:
+            return tach.sample_live_rpm()
+        finally:
+            tach.close()
+    except PermissionError:
+        if not allow_sudo_fallback or os.geteuid() == 0:
+            return None
+        sudo_bin = shutil.which("sudo")
+        if not sudo_bin:
+            return None
+        res = subprocess.run(
+            [
+                sudo_bin,
+                "-n",
+                sys.executable,
+                os.path.abspath(__file__),
+                "-c",
+                config_path,
+                "rpm",
+                "--raw",
+                "--no-sudo",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip().isdigit():
+            return int(res.stdout.strip())
+        return None
+    except Exception:
+        return None
 
 
 class SystemdNotifier:
@@ -1111,6 +1224,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         notifier.close()
         if tach is not None:
             tach.close()
+        _remove_runtime_status()
         try:
             pwm.set_duty(100.0)
         except Exception:
@@ -1121,6 +1235,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     pwm.set_duty(cfg.exit_duty)
     if tach is not None:
         tach.close()
+    _remove_runtime_status()
     notifier.set_status(f"Stopping, fallback duty set to {cfg.exit_duty:.1f}%", stopping=True)
     notifier.close()
     return 0
@@ -1133,18 +1248,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     alt_func, channel, _, expected_sig = HW_PWM_PINS[cfg.gpio_pin]
     boot_cfg = find_boot_config_path()
     pinmux = get_gpio_pinmux_state(cfg.gpio_pin)
-
-    rt: dict | None = None
-    rt_age: float = 1e9
-    if os.path.exists(RUNTIME_STATUS_PATH):
-        try:
-            with open(RUNTIME_STATUS_PATH, "r", encoding="utf-8") as f:
-                rt = json.load(f)
-            rt_age = time.time() - float(rt.get("timestamp", 0))
-        except Exception:
-            rt = None
-
-    daemon_fresh = rt is not None and rt_age < max(5.0, cfg.sample_interval * 3.0)
+    rt, rt_age = _load_active_daemon_status(cfg)
 
     print(f"CPU Temperature : {temp_c:.2f} C")
     print(f"Configured GPIO : BCM GPIO {cfg.gpio_pin} (PWM channel {channel}, {cfg.frequency_hz} Hz)")
@@ -1179,7 +1283,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     if cfg.tach_gpio_pin is None:
         print("Tachometer      : disabled")
-    elif daemon_fresh and rt is not None and rt.get("tach_gpio_pin") == cfg.tach_gpio_pin and rt.get("rpm") is not None:
+    elif rt is not None and rt.get("tach_gpio_pin") == cfg.tach_gpio_pin and rt.get("rpm") is not None:
         rpm_val = int(rt["rpm"])
         if rt.get("stalled"):
             tach_note = "STALL DETECTED"
@@ -1194,22 +1298,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             f"({tach_note}, {cfg.tach_pulses_per_rev} pulses/rev)"
         )
     else:
-        sampled_rpm: int | None = None
-        try:
-            tach = GpioTachometer(
-                cfg.tach_gpio_pin,
-                pulses_per_rev=cfg.tach_pulses_per_rev,
-                debounce_us=cfg.tach_debounce_us,
-                quiet_ready=True,
-            )
-            try:
-                time.sleep(0.6)
-                sampled_rpm = tach.read_rpm()
-            finally:
-                tach.close()
-        except Exception:
-            sampled_rpm = None
-
+        sampled_rpm = _measure_standalone_rpm(cfg, args.config)
         if sampled_rpm is not None:
             print(
                 f"Tachometer      : BCM GPIO {cfg.tach_gpio_pin} | {sampled_rpm} RPM "
@@ -1218,16 +1307,46 @@ def cmd_status(args: argparse.Namespace) -> int:
         else:
             print(
                 f"Tachometer      : BCM GPIO {cfg.tach_gpio_pin} "
-                f"({cfg.tach_pulses_per_rev} pulses/rev; run with sudo or start daemon to read RPM)"
+                f"({cfg.tach_pulses_per_rev} pulses/rev; run with sudo or re-login for gpio/dialout group)"
             )
 
     if rt is not None:
+        pid_str = f" (PID {rt.get('pid')})" if rt.get("pid") else ""
         rpm_field = f", rpm={rt.get('rpm')} RPM" if rt.get("rpm") is not None else ""
         print(
-            f"Daemon Telemetry: EMA={rt.get('ema_temp_c')}C, "
+            f"Daemon Status   : active{pid_str} | EMA={rt.get('ema_temp_c')}C, "
             f"target={rt.get('target_duty_pct')}%, applied={rt.get('applied_duty_pct')}%"
             f"{rpm_field}, spinning={rt.get('spinning')} (updated {rt_age:.1f}s ago)"
         )
+    else:
+        print("Daemon Status   : inactive (service not running)")
+    return 0
+
+
+def cmd_rpm(args: argparse.Namespace) -> int:
+    cfg = FanConfig.load(args.config)
+    if cfg.tach_gpio_pin is None:
+        print("Tachometer is disabled in configuration.", file=sys.stderr)
+        return 1
+    rt, _ = _load_active_daemon_status(cfg)
+    if rt is not None and rt.get("tach_gpio_pin") == cfg.tach_gpio_pin and rt.get("rpm") is not None:
+        rpm_val: int | None = int(rt["rpm"])
+    else:
+        rpm_val = _measure_standalone_rpm(
+            cfg,
+            args.config,
+            allow_sudo_fallback=not args.no_sudo,
+        )
+    if rpm_val is None:
+        print(
+            f"Unable to read BCM GPIO {cfg.tach_gpio_pin} tachometer (run with sudo).",
+            file=sys.stderr,
+        )
+        return 1
+    if args.raw:
+        print(rpm_val)
+    else:
+        print(f"{rpm_val} RPM")
     return 0
 
 
@@ -1277,7 +1396,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command")
     sub.add_parser("prepare", help="Check and auto-configure all hardware PWM prerequisites")
     sub.add_parser("run", help="Run continuous stepless fan control daemon (default)")
-    sub.add_parser("status", help="Show current CPU temperature, PWM state, and fan RPM")
+    sub.add_parser("status", help="Show live CPU temperature, PWM state, and fan RPM")
+
+    p_rpm = sub.add_parser("rpm", help="Read current live fan speed in RPM")
+    p_rpm.add_argument("--raw", action="store_true", help="Print integer RPM only")
+    p_rpm.add_argument("--no-sudo", action="store_true", help=argparse.SUPPRESS)
 
     p_set = sub.add_parser("set", help="Manually set PWM duty cycle percentage (0-100)")
     p_set.add_argument("duty", type=float, help="Duty cycle percentage (0..100)")
@@ -1302,6 +1425,8 @@ def main() -> int:
         return cmd_run(args)
     if cmd == "status":
         return cmd_status(args)
+    if cmd == "rpm":
+        return cmd_rpm(args)
     if cmd == "set":
         return cmd_set(args)
     if cmd == "test":

@@ -72,8 +72,10 @@ The installer deploys the executable, configuration file, and systemd unit, then
 # Check service status via systemd (Status line shows live CPU temp, smoothed temp, PWM duty, and RPM)
 systemctl status raspi-pwm-fan
 
-# Or inspect detailed hardware PWM sysfs, pinmux, and tachometer RPM directly
+# Inspect live CPU temperature, hardware PWM sysfs state, and live fan RPM
+# (works whether raspi-pwm-fan.service is running or stopped)
 raspi-pwm-fan status
+raspi-pwm-fan rpm                # Print current live fan RPM only
 
 # Follow live service logs
 sudo journalctl -u raspi-pwm-fan -f
