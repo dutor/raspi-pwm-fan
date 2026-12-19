@@ -9,15 +9,19 @@ every control cycle so kernel updates and delayed out-of-tree driver reloads
 
 Features independent per-zone thermal curves (taking the maximum cooling demand),
 dual-rule CPU thermal evaluation (all-core average bulk heat + high-threshold
-single-core hotspot safety guard), EMA smoothing, asymmetric ramp-up/glide-down
-slew-rate control, cold-start and stall recovery boost, hardware SmartGuardian
-auto-mode fallback on exit, and zero-dependency systemd sd_notify integration.
+single-core hotspot safety guard), non-waking ATA CHECK POWER MODE (0xE5 via
+/dev/sg*) HDD standby detection and frozen-cache cooldown decay, EMA smoothing,
+asymmetric ramp-up/glide-down slew-rate control, cold-start and stall recovery
+boost, hardware SmartGuardian auto-mode fallback on exit, and zero-dependency
+systemd sd_notify integration.
 """
 
 from __future__ import annotations
 
 import argparse
 import configparser
+import ctypes
+import fcntl
 import glob
 import json
 import logging
@@ -32,6 +36,38 @@ DEFAULT_CONFIG_PATH = "/etc/nas-pwm-fan.conf"
 RUNTIME_STATUS_PATH = "/run/nas-pwm-fan.json"
 CPU_DRIVER_NAMES = ("coretemp", "k10temp", "zenpower")
 
+# Linux SCSI Generic SG_IO definitions (<scsi/sg.h>) for non-waking ATA 0xE5 power check
+_SG_IO = 0x2285
+_SG_DXFER_NONE = -1
+_HDD_POWER_PROBE_INTERVAL_SEC = 15.0
+
+
+class _SgIoHdr(ctypes.Structure):
+    _fields_ = [
+        ("interface_id", ctypes.c_int),
+        ("dxfer_direction", ctypes.c_int),
+        ("cmd_len", ctypes.c_ubyte),
+        ("mx_sb_len", ctypes.c_ubyte),
+        ("iovec_count", ctypes.c_ushort),
+        ("dxfer_len", ctypes.c_uint),
+        ("dxferp", ctypes.c_void_p),
+        ("cmdp", ctypes.c_void_p),
+        ("sbp", ctypes.c_void_p),
+        ("timeout", ctypes.c_uint),
+        ("flags", ctypes.c_uint),
+        ("pack_id", ctypes.c_int),
+        ("usr_ptr", ctypes.c_void_p),
+        ("status", ctypes.c_ubyte),
+        ("masked_status", ctypes.c_ubyte),
+        ("msg_status", ctypes.c_ubyte),
+        ("sb_len_wr", ctypes.c_ubyte),
+        ("host_status", ctypes.c_ushort),
+        ("driver_status", ctypes.c_ushort),
+        ("resid", ctypes.c_int),
+        ("duration", ctypes.c_uint),
+        ("info", ctypes.c_uint),
+    ]
+
 
 @dataclass
 class ZoneConfig:
@@ -45,6 +81,18 @@ class CpuZoneConfig(ZoneConfig):
     mode: str = "avg_with_hotspot"  # avg_with_hotspot | max
     hotspot_min: float = 78.0
     hotspot_max: float = 95.0
+
+
+@dataclass
+class HddZoneConfig(ZoneConfig):
+    standby_cooldown_min: float = 15.0
+
+
+@dataclass
+class HddSensor:
+    label: str
+    temp_path: str
+    sg_path: str | None = None
 
 
 @dataclass
@@ -76,7 +124,14 @@ class NasFanConfig:
             hotspot_max=95.0,
         )
     )
-    hdd: ZoneConfig = field(default_factory=lambda: ZoneConfig(True, 40.0, 52.0))
+    hdd: HddZoneConfig = field(
+        default_factory=lambda: HddZoneConfig(
+            enabled=True,
+            temp_min=40.0,
+            temp_max=52.0,
+            standby_cooldown_min=15.0,
+        )
+    )
     nvme: ZoneConfig = field(default_factory=lambda: ZoneConfig(True, 46.0, 68.0))
 
     @classmethod
@@ -117,12 +172,20 @@ class NasFanConfig:
             cfg.cpu.hotspot_min = s.getfloat("hotspot_min", cfg.cpu.hotspot_min)
             cfg.cpu.hotspot_max = s.getfloat("hotspot_max", cfg.cpu.hotspot_max)
 
-        for sec_name, zone_obj in (("hdd", cfg.hdd), ("nvme", cfg.nvme)):
-            if sec_name in parser:
-                s = parser[sec_name]
-                zone_obj.enabled = s.getboolean("enabled", zone_obj.enabled)
-                zone_obj.temp_min = s.getfloat("temp_min", zone_obj.temp_min)
-                zone_obj.temp_max = s.getfloat("temp_max", zone_obj.temp_max)
+        if "hdd" in parser:
+            s = parser["hdd"]
+            cfg.hdd.enabled = s.getboolean("enabled", cfg.hdd.enabled)
+            cfg.hdd.temp_min = s.getfloat("temp_min", cfg.hdd.temp_min)
+            cfg.hdd.temp_max = s.getfloat("temp_max", cfg.hdd.temp_max)
+            cfg.hdd.standby_cooldown_min = max(
+                0.0, s.getfloat("standby_cooldown_min", cfg.hdd.standby_cooldown_min)
+            )
+
+        if "nvme" in parser:
+            s = parser["nvme"]
+            cfg.nvme.enabled = s.getboolean("enabled", cfg.nvme.enabled)
+            cfg.nvme.temp_min = s.getfloat("temp_min", cfg.nvme.temp_min)
+            cfg.nvme.temp_max = s.getfloat("temp_max", cfg.nvme.temp_max)
 
         cfg.validate()
         return cfg
@@ -230,12 +293,82 @@ def _write_int(path: str, value: int) -> bool:
         return False
 
 
+def probe_ata_power_mode(sg_path: str | None) -> str | None:
+    """
+    Non-waking ATA CHECK POWER MODE (0xE5) probe via SCSI Generic (/dev/sg*).
+    Bypasses the Linux block layer so sleeping SATA drives never spin up and
+    firmware EPC Standby_z timers are never reset.
+
+    Returns 'standby', 'idle', 'active', or None if unavailable/unprivileged.
+    """
+    if not sg_path or not os.path.exists(sg_path):
+        return None
+
+    sense = ctypes.create_string_buffer(32)
+    cdb = (ctypes.c_ubyte * 16)(
+        0x85, 0x06, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE5, 0x00,
+    )
+    hdr = _SgIoHdr()
+    hdr.interface_id = ord("S")
+    hdr.dxfer_direction = _SG_DXFER_NONE
+    hdr.cmd_len = 16
+    hdr.mx_sb_len = 32
+    hdr.dxfer_len = 0
+    hdr.cmdp = ctypes.cast(cdb, ctypes.c_void_p)
+    hdr.sbp = ctypes.cast(sense, ctypes.c_void_p)
+    hdr.timeout = 2000
+
+    try:
+        fd = os.open(sg_path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        fcntl.ioctl(fd, _SG_IO, hdr)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    raw = bytes(sense.raw[: hdr.sb_len_wr])
+    nsect: int | None = None
+    ata_err = 0
+
+    if len(raw) >= 8 and (raw[0] & 0x7F) in (0x72, 0x73):
+        idx = 8
+        end = min(len(raw), 8 + raw[7])
+        while idx + 2 <= end:
+            dtype = raw[idx]
+            dlen = raw[idx + 1]
+            if dtype == 0x09 and idx + 14 <= len(raw):
+                ata_err = raw[idx + 3]
+                nsect = raw[idx + 5]
+                ata_status = raw[idx + 13]
+                if ata_status & 0x01:  # ATA_ERR
+                    return None
+                break
+            idx += 2 + dlen
+
+    if nsect is None or ata_err != 0:
+        return None
+    if nsect in (0x00, 0x40):
+        return "standby"
+    if nsect in (0x80, 0x82, 0x83):
+        return "idle"
+    if nsect in (0x41, 0x81, 0xFF):
+        return "active"
+    return "active"
+
+
 def discover_hwmon(
     chip_name: str, pwm_ch: int, fan_ch: int
-) -> tuple[FanHwmon | None, list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+) -> tuple[FanHwmon | None, list[tuple[str, str]], list[HddSensor], list[tuple[str, str]]]:
     fan_ctrl: FanHwmon | None = None
     cpu_sensors: list[tuple[str, str]] = []
-    hdd_sensors: list[tuple[str, str]] = []
+    hdd_sensors: list[HddSensor] = []
     nvme_sensors: list[tuple[str, str]] = []
 
     for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
@@ -265,7 +398,9 @@ def discover_hwmon(
             tf = os.path.join(d, "temp1_input")
             if os.path.exists(tf):
                 blk_dir = os.path.join(d, "device", "block")
+                sg_dir = os.path.join(d, "device", "scsi_generic")
                 lbl = os.path.basename(d)
+                sg_path: str | None = None
                 if os.path.isdir(blk_dir):
                     try:
                         blks = sorted(os.listdir(blk_dir))
@@ -273,7 +408,16 @@ def discover_hwmon(
                             lbl = blks[0]
                     except OSError:
                         pass
-                hdd_sensors.append((lbl, tf))
+                if os.path.isdir(sg_dir):
+                    try:
+                        sgs = sorted(os.listdir(sg_dir))
+                        if sgs:
+                            candidate = f"/dev/{sgs[0]}"
+                            if os.path.exists(candidate):
+                                sg_path = candidate
+                    except OSError:
+                        pass
+                hdd_sensors.append(HddSensor(label=lbl, temp_path=tf, sg_path=sg_path))
 
         elif name == "nvme":
             chosen: tuple[str, str] | None = None
@@ -290,7 +434,7 @@ def discover_hwmon(
             if chosen is not None:
                 nvme_sensors.append(chosen)
 
-    hdd_sensors.sort(key=lambda item: item[0])
+    hdd_sensors.sort(key=lambda item: item.label)
     return fan_ctrl, cpu_sensors, hdd_sensors, nvme_sensors
 
 
@@ -300,6 +444,15 @@ def read_group_temps(sensors: list[tuple[str, str]]) -> list[tuple[str, float]]:
         val = _read_int(path)
         if val is not None and -50000 < val < 150000:
             out.append((lbl, val / 1000.0))
+    return out
+
+
+def read_hdd_temps(sensors: list[HddSensor]) -> list[tuple[HddSensor, float]]:
+    out: list[tuple[HddSensor, float]] = []
+    for s in sensors:
+        val = _read_int(s.temp_path)
+        if val is not None and -50000 < val < 150000:
+            out.append((s, val / 1000.0))
     return out
 
 
@@ -317,6 +470,29 @@ def summarize_cpu_temps(
     core_avg = sum(v for _, v in avg_pool) / len(avg_pool)
     max_lbl, max_val = max(readings, key=lambda item: item[1])
     return core_avg, len(avg_pool), max_lbl, max_val, avg_pool
+
+
+def effective_hdd_temp(
+    raw_temp: float,
+    power_state: str | None,
+    standby_elapsed_sec: float,
+    temp_min: float,
+    cooldown_min: float,
+) -> float:
+    """
+    Adjusts frozen drivetemp readings for drives in ATA standby:
+    when a drive enters standby above temp_min, decays the excess above
+    temp_min linearly to 0 across cooldown_min minutes.
+    """
+    if power_state != "standby" or raw_temp <= temp_min:
+        return raw_temp
+    if cooldown_min <= 0.0:
+        return temp_min
+    cooldown_sec = cooldown_min * 60.0
+    if standby_elapsed_sec >= cooldown_sec:
+        return temp_min
+    frac = max(0.0, 1.0 - (standby_elapsed_sec / cooldown_sec))
+    return temp_min + (raw_temp - temp_min) * frac
 
 
 def compute_curve_pwm(
@@ -391,6 +567,7 @@ def _load_active_daemon_status(max_age: float = 15.0) -> tuple[dict[str, object]
 def format_systemd_status(
     zone_temps: dict[str, float],
     cpu_mode: str,
+    hdd_power: dict[str, str],
     applied_pwm: int,
     target_pwm: int,
     rpm: int | None,
@@ -401,9 +578,20 @@ def format_systemd_status(
         z_parts.append(f"CPU avg {zone_temps['cpu_avg']:.1f}C (max {zone_temps['cpu_max']:.1f}C)")
     elif "cpu_max" in zone_temps:
         z_parts.append(f"CPU {zone_temps['cpu_max']:.1f}C")
-    for k in ("hdd", "nvme"):
-        if k in zone_temps:
-            z_parts.append(f"{k.upper()} {zone_temps[k]:.1f}C")
+
+    if "hdd" in zone_temps:
+        sb_cnt = sum(1 for st in hdd_power.values() if st == "standby")
+        tot_cnt = len(hdd_power)
+        if tot_cnt > 0 and sb_cnt == tot_cnt:
+            z_parts.append(f"HDD {zone_temps['hdd']:.1f}C (standby {sb_cnt}/{tot_cnt})")
+        elif sb_cnt > 0:
+            z_parts.append(f"HDD {zone_temps['hdd']:.1f}C ({sb_cnt}/{tot_cnt} standby)")
+        else:
+            z_parts.append(f"HDD {zone_temps['hdd']:.1f}C")
+
+    if "nvme" in zone_temps:
+        z_parts.append(f"NVME {zone_temps['nvme']:.1f}C")
+
     z_str = " | ".join(z_parts) if z_parts else "No sensors"
     pct = applied_pwm / 255.0 * 100.0
     rpm_str = f", {rpm} RPM" if rpm is not None else ""
@@ -440,6 +628,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, handle_signal)
 
     ema_temps: dict[str, float] = {}
+    hdd_power_states: dict[str, str] = {}
+    hdd_standby_since: dict[str, float] = {}
+    last_power_probe_ts = -999.0
+
     current_pwm: int | None = None
     last_hwmon_dir: str | None = None
     waiting_logged = False
@@ -499,8 +691,25 @@ def cmd_run(args: argparse.Namespace) -> int:
                     _write_int(fan_ctrl.pwm_path, current_pwm)
                 _write_int(fan_ctrl.enable_path, 1)
 
+            now = time.monotonic()
+            if hdd_s and (now - last_power_probe_ts >= _HDD_POWER_PROBE_INTERVAL_SEC):
+                active_labels = {s.label for s in hdd_s}
+                for stale_lbl in list(hdd_power_states):
+                    if stale_lbl not in active_labels:
+                        hdd_power_states.pop(stale_lbl, None)
+                        hdd_standby_since.pop(stale_lbl, None)
+                for s in hdd_s:
+                    pstate = probe_ata_power_mode(s.sg_path)
+                    if pstate is not None:
+                        hdd_power_states[s.label] = pstate
+                        if pstate == "standby":
+                            hdd_standby_since.setdefault(s.label, now)
+                        else:
+                            hdd_standby_since.pop(s.label, None)
+                last_power_probe_ts = now
+
             cpu_readings = read_group_temps(cpu_s)
-            hdd_readings = read_group_temps(hdd_s)
+            hdd_readings = read_hdd_temps(hdd_s)
             nvme_readings = read_group_temps(nvme_s)
 
             any_valid_temp = False
@@ -580,32 +789,78 @@ def cmd_run(args: argparse.Namespace) -> int:
                             target_pwm = cpu_pwm
                             winning_zone = "cpu"
 
-            # 2. Storage zones (SATA HDD & NVMe Composite)
-            for zname, zcfg, readings in (
-                ("hdd", cfg.hdd, hdd_readings),
-                ("nvme", cfg.nvme, nvme_readings),
-            ):
-                if not readings:
-                    continue
+            # 2. SATA HDD zone (with standby frozen-cache cooldown decay)
+            if hdd_readings:
                 any_valid_temp = True
-                raw_max = max(v for _, v in readings)
-                ema_val = _update_ema(ema_temps, zname, raw_max, cfg.ema_alpha)
-                zone_ema_snapshot[zname] = round(ema_val, 2)
-                z_pwm = (
-                    compute_curve_pwm(
-                        ema_val, zcfg.temp_min, zcfg.temp_max, cfg.min_pwm, cfg.max_pwm, cfg.curve
+                eff_hdd_vals: list[float] = []
+                for s, raw_t in hdd_readings:
+                    pstate = hdd_power_states.get(s.label)
+                    sb_elapsed = (
+                        (now - hdd_standby_since[s.label])
+                        if pstate == "standby" and s.label in hdd_standby_since
+                        else 0.0
                     )
-                    if zcfg.enabled
+                    eff_hdd_vals.append(
+                        effective_hdd_temp(
+                            raw_t,
+                            pstate,
+                            sb_elapsed,
+                            cfg.hdd.temp_min,
+                            cfg.hdd.standby_cooldown_min,
+                        )
+                    )
+                eff_hdd_max = max(eff_hdd_vals)
+                ema_hdd = _update_ema(ema_temps, "hdd", eff_hdd_max, cfg.ema_alpha)
+                zone_ema_snapshot["hdd"] = round(ema_hdd, 2)
+                hdd_pwm = (
+                    compute_curve_pwm(
+                        ema_hdd,
+                        cfg.hdd.temp_min,
+                        cfg.hdd.temp_max,
+                        cfg.min_pwm,
+                        cfg.max_pwm,
+                        cfg.curve,
+                    )
+                    if cfg.hdd.enabled
                     else cfg.min_pwm
                 )
-                zone_pwm_snapshot[zname] = z_pwm
-                summary_parts.append(f"{zname}={ema_val:.1f}C(pwm={z_pwm})")
-                if zcfg.enabled:
-                    if ema_val >= zcfg.temp_max:
+                zone_pwm_snapshot["hdd"] = hdd_pwm
+                sb_cnt = sum(1 for s, _ in hdd_readings if hdd_power_states.get(s.label) == "standby")
+                sb_tag = f",standby={sb_cnt}/{len(hdd_readings)}" if sb_cnt > 0 else ""
+                summary_parts.append(f"hdd={ema_hdd:.1f}C(pwm={hdd_pwm}{sb_tag})")
+                if cfg.hdd.enabled:
+                    if ema_hdd >= cfg.hdd.temp_max:
                         hit_max = True
-                    if z_pwm > target_pwm:
-                        target_pwm = z_pwm
-                        winning_zone = zname
+                    if hdd_pwm > target_pwm:
+                        target_pwm = hdd_pwm
+                        winning_zone = "hdd"
+
+            # 3. NVMe Composite zone
+            if nvme_readings:
+                any_valid_temp = True
+                raw_nvme_max = max(v for _, v in nvme_readings)
+                ema_nvme = _update_ema(ema_temps, "nvme", raw_nvme_max, cfg.ema_alpha)
+                zone_ema_snapshot["nvme"] = round(ema_nvme, 2)
+                nvme_pwm = (
+                    compute_curve_pwm(
+                        ema_nvme,
+                        cfg.nvme.temp_min,
+                        cfg.nvme.temp_max,
+                        cfg.min_pwm,
+                        cfg.max_pwm,
+                        cfg.curve,
+                    )
+                    if cfg.nvme.enabled
+                    else cfg.min_pwm
+                )
+                zone_pwm_snapshot["nvme"] = nvme_pwm
+                summary_parts.append(f"nvme={ema_nvme:.1f}C(pwm={nvme_pwm})")
+                if cfg.nvme.enabled:
+                    if ema_nvme >= cfg.nvme.temp_max:
+                        hit_max = True
+                    if nvme_pwm > target_pwm:
+                        target_pwm = nvme_pwm
+                        winning_zone = "nvme"
 
             if not any_valid_temp:
                 target_pwm = max(cfg.fallback_pwm, 120)
@@ -629,7 +884,6 @@ def cmd_run(args: argparse.Namespace) -> int:
                 next_pwm = current_pwm
 
             rpm = _read_int(fan_ctrl.fan_path) if fan_ctrl.fan_path else None
-            now = time.monotonic()
             applied_pwm = next_pwm
             stalled = False
 
@@ -658,7 +912,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 
             notifier.set_status(
                 format_systemd_status(
-                    zone_ema_snapshot, cfg.cpu.mode, applied_pwm, target_pwm, rpm, winning_zone
+                    zone_ema_snapshot,
+                    cfg.cpu.mode,
+                    hdd_power_states,
+                    applied_pwm,
+                    target_pwm,
+                    rpm,
+                    winning_zone,
                 )
             )
             _write_runtime_status(
@@ -674,6 +934,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "cpu_mode": cfg.cpu.mode,
                     "ema_temps": zone_ema_snapshot,
                     "zone_pwms": zone_pwm_snapshot,
+                    "hdd_power": dict(hdd_power_states),
+                    "hdd_standby_sec": {
+                        lbl: round(now - ts_since, 1)
+                        for lbl, ts_since in hdd_standby_since.items()
+                        if hdd_power_states.get(lbl) == "standby"
+                    },
                 }
             )
 
@@ -762,6 +1028,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     best_pwm = cfg.min_pwm
     best_zone = "idle"
     ema_map = rt.get("ema_temps", {}) if isinstance(rt, dict) else {}
+    rt_hdd_power = rt.get("hdd_power", {}) if isinstance(rt, dict) else {}
 
     print("-" * 80)
     cpu_readings = read_group_temps(cpu_s)
@@ -864,34 +1131,88 @@ def cmd_status(args: argparse.Namespace) -> int:
                 best_pwm = pwm_max
                 best_zone = "cpu"
 
-    for key, title, sensors, zcfg in (
-        ("hdd", "HDD", hdd_s, cfg.hdd),
-        ("nvme", "NVMe", nvme_s, cfg.nvme),
-    ):
-        readings = read_group_temps(sensors)
-        if not readings:
-            print(f"{title:14s}: no readings (enabled={zcfg.enabled})")
-            continue
-        max_lbl, max_t = max(readings, key=lambda item: item[1])
-        eff_t = float(ema_map[key]) if isinstance(ema_map, dict) and key in ema_map else max_t
+    # SATA HDD zone (display non-waking power mode per drive: standby / idle / active)
+    hdd_readings = read_hdd_temps(hdd_s)
+    if not hdd_readings:
+        print(f"HDD           : no readings (enabled={cfg.hdd.enabled})")
+    else:
+        power_map: dict[str, str] = {}
+        for s, _ in hdd_readings:
+            if isinstance(rt_hdd_power, dict) and s.label in rt_hdd_power:
+                power_map[s.label] = str(rt_hdd_power[s.label])
+            else:
+                probed = probe_ata_power_mode(s.sg_path)
+                if probed is not None:
+                    power_map[s.label] = probed
+
+        max_sensor, max_t = max(hdd_readings, key=lambda item: item[1])
+        eff_t = (
+            float(ema_map["hdd"])
+            if isinstance(ema_map, dict) and "hdd" in ema_map
+            else max_t
+        )
         z_pwm = (
             compute_curve_pwm(
-                eff_t, zcfg.temp_min, zcfg.temp_max, cfg.min_pwm, cfg.max_pwm, cfg.curve
+                eff_t, cfg.hdd.temp_min, cfg.hdd.temp_max, cfg.min_pwm, cfg.max_pwm, cfg.curve
             )
-            if zcfg.enabled
+            if cfg.hdd.enabled
             else cfg.min_pwm
         )
-        detail = ", ".join(f"{k}={v:.1f}C" for k, v in readings[:6])
-        if len(readings) > 6:
-            detail += f" (+{len(readings) - 6} more)"
-        ema_note = f" (EMA {eff_t:.1f}C)" if isinstance(ema_map, dict) and key in ema_map else ""
-        print(
-            f"{title:14s}: max={max_t:4.1f}C{ema_note} [{max_lbl}] | "
-            f"range=[{zcfg.temp_min:.0f}..{zcfg.temp_max:.0f}C] -> PWM={z_pwm:3d} | {detail}"
+        detail_items: list[str] = []
+        for s, v in hdd_readings[:6]:
+            st = power_map.get(s.label)
+            if st:
+                detail_items.append(f"{s.label}={v:.1f}C({st})")
+            else:
+                detail_items.append(f"{s.label}={v:.1f}C")
+        detail = ", ".join(detail_items)
+        if len(hdd_readings) > 6:
+            detail += f" (+{len(hdd_readings) - 6} more)"
+
+        sb_cnt = sum(1 for st in power_map.values() if st == "standby")
+        sb_badge = f", {sb_cnt}/{len(hdd_readings)} standby" if sb_cnt > 0 else ""
+        ema_note = (
+            f" (EMA {eff_t:.1f}C)" if isinstance(ema_map, dict) and "hdd" in ema_map else ""
         )
-        if zcfg.enabled and z_pwm > best_pwm:
+        print(
+            f"HDD           : max={max_t:4.1f}C{ema_note} [{max_sensor.label}{sb_badge}] | "
+            f"range=[{cfg.hdd.temp_min:.0f}..{cfg.hdd.temp_max:.0f}C] -> PWM={z_pwm:3d} | {detail}"
+        )
+        if cfg.hdd.enabled and z_pwm > best_pwm:
             best_pwm = z_pwm
-            best_zone = key
+            best_zone = "hdd"
+
+    # NVMe zone
+    nvme_readings = read_group_temps(nvme_s)
+    if not nvme_readings:
+        print(f"NVMe          : no readings (enabled={cfg.nvme.enabled})")
+    else:
+        max_lbl, max_t = max(nvme_readings, key=lambda item: item[1])
+        eff_t = (
+            float(ema_map["nvme"])
+            if isinstance(ema_map, dict) and "nvme" in ema_map
+            else max_t
+        )
+        z_pwm = (
+            compute_curve_pwm(
+                eff_t, cfg.nvme.temp_min, cfg.nvme.temp_max, cfg.min_pwm, cfg.max_pwm, cfg.curve
+            )
+            if cfg.nvme.enabled
+            else cfg.min_pwm
+        )
+        detail = ", ".join(f"{k}={v:.1f}C" for k, v in nvme_readings[:6])
+        if len(nvme_readings) > 6:
+            detail += f" (+{len(nvme_readings) - 6} more)"
+        ema_note = (
+            f" (EMA {eff_t:.1f}C)" if isinstance(ema_map, dict) and "nvme" in ema_map else ""
+        )
+        print(
+            f"NVMe          : max={max_t:4.1f}C{ema_note} [{max_lbl}] | "
+            f"range=[{cfg.nvme.temp_min:.0f}..{cfg.nvme.temp_max:.0f}C] -> PWM={z_pwm:3d} | {detail}"
+        )
+        if cfg.nvme.enabled and z_pwm > best_pwm:
+            best_pwm = z_pwm
+            best_zone = "nvme"
 
     print("-" * 80)
     print(f"Target Demand : PWM={best_pwm}/255 ({best_pwm / 255.0 * 100.0:.1f}%, active_zone={best_zone})")
